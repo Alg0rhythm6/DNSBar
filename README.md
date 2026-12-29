@@ -24,7 +24,25 @@ DNSBar answers DNS queries on `127.0.0.1:53`, keeps the results in a local cache
 - Xcode 27 to build
 - An Apple Development or Developer ID certificate. The privileged helper only accepts an app signed by the same team.
 
-The disk image on the [Releases](https://github.com/Alg0rhythm6/DNSBar/releases) page is built by GitHub Actions without a developer certificate. It **can't manage the system DNS**, and macOS blocks it until you choose Open Anyway in System Settings › Privacy & Security. It is only useful for a look at the app and the local test port. For full use, build from source.
+## Download
+
+The `.dmg` on the [Releases](https://github.com/Alg0rhythm6/DNSBar/releases) page is built by GitHub Actions without a developer certificate and is not notarized. Check it against the `.sha256` file, then drag DNSBar to Applications.
+
+**To open it**, remove the download mark, which skips the macOS check for this app:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/DNSBar.app
+```
+
+As downloaded, it **can't manage the system DNS**. You can only look at the app and use the local test port.
+
+**To get full use**, also sign it with your own Apple Development certificate (create one in Xcode's account settings) before opening it:
+
+```sh
+codesign -f -o runtime --preserve-metadata=identifier,entitlements -s "Apple Development" /Applications/DNSBar.app/Contents/MacOS/DNSBarHelper /Applications/DNSBar.app
+```
+
+If `codesign` says the name is ambiguous, run `security find-identity -v -p codesigning` and use the 40-character ID instead. Don't share the re-signed app: its signature contains your personal details.
 
 ## Build and install
 

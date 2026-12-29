@@ -24,7 +24,25 @@ DNSBar 在 `127.0.0.1:53` 回答 DNS 查询，把结果缓存在本机，并可�
 - 编译需要 Xcode 27
 - Apple Development 或 Developer ID 证书：管理员辅助程序只接受同一团队签名的 App
 
-[Releases](https://github.com/Alg0rhythm6/DNSBar/releases) 页面的安装包由 GitHub Actions 构建，没有开发者证书签名，**不能接管系统 DNS**。首次打开会被 macOS 拦住，需要在“系统设置 › 隐私与安全性”里选择“仍要打开”。它只适合看看界面和使用本地测试端口，完整功能请从源码构建。
+## 下载
+
+[Releases](https://github.com/Alg0rhythm6/DNSBar/releases) 页面的 `.dmg` 由 GitHub Actions 构建，没有开发者证书签名，也没有经过 Apple 公证。先用 `.sha256` 文件核对，再把 DNSBar 拖进“应用程序”。
+
+**只想打开**：去掉下载标记，这会跳过 macOS 对这个 App 的检查：
+
+```sh
+xattr -dr com.apple.quarantine /Applications/DNSBar.app
+```
+
+直接下载的版本**不能接管系统 DNS**，只能看看界面和使用本地测试端口。
+
+**想用完整功能**：打开之前，再用自己的 Apple Development 证书重新签名（可以在 Xcode 的账号设置里创建）：
+
+```sh
+codesign -f -o runtime --preserve-metadata=identifier,entitlements -s "Apple Development" /Applications/DNSBar.app/Contents/MacOS/DNSBarHelper /Applications/DNSBar.app
+```
+
+如果提示证书不唯一（ambiguous），运行 `security find-identity -v -p codesigning`，改用那串 40 位编号。重签后的 App 不要发给别人，签名里有你的个人信息。
 
 ## 编译和安装
 
