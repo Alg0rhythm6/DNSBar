@@ -81,13 +81,10 @@ public struct Router: Sendable {
         let name = name.lowercased
         return routes.contains { name.isWithin($0.suffix) }
     }
-    /// 不能因为换了网络，就在用户没有访问时把内部域名发给公共上游。
-    func mayPrefetch(_ name: DNSName, wasInternal: Bool?) -> Bool {
-        // 未知网络的兜底 DNS 只能响应客户端新请求，不能根据历史主动发送内部名称。
-        if isInternal(name) { return hasMatchedProfile }
-        // 不知道来源的旧记录，只要属于任何一个配置的内部域名就不自动查询。
+    /// 属于任何一个配置的内部域名，包括当前没有生效的。
+    func isConfigured(_ name: DNSName) -> Bool {
         let name = name.lowercased
-        return !(wasInternal ?? internalSuffixes.contains { name.isWithin($0) })
+        return internalSuffixes.contains { name.isWithin($0) }
     }
 
     public func select(_ name: DNSName) throws -> UpstreamPool {

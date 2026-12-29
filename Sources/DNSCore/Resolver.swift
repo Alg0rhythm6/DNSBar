@@ -30,13 +30,11 @@ public actor Resolver {
     private var refreshing: Set<CacheKey> = []
     private var backoff: [CacheKey: Date] = [:]
     private let stats = SharedStats()
-    private var history: UsageHistory
-    /// 切换组后，在读完历史之前仅保存增量，避免覆盖尚未载入的记录。
-    private var historyDirty = false, historyLoaded = true
+    /// 所有网络的常用域名，启动时读取一次，切换网络时不变。
+    private var history: FrequentDomains
+    private var historyDirty = false
     /// 等待删除所有网络的历史文件。
     private var historyPurge = false
-    /// 历史被整体丢弃后递增，还在读取的旧内容不再合并进来。
-    private var historyVersion = 0
     private var prefetching = false
     /// 刷新失败或答案不适合提前刷新的，到这个时间再试。
     private var prefetchAfter: [CacheKey: Date] = [:]
@@ -51,7 +49,8 @@ public actor Resolver {
         self.portalPool = portalPool
         self.config = config; self.router = router; self.store = store
         disk = SnapshotDisk(store)
-        history = config.prefetch ? (try? store.loadHistory(group: router.group)) ?? UsageHistory() : UsageHistory()
+        history = config.prefetch ? (try? store.loadFrequentDomains()) ?? FrequentDomains() : FrequentDomains()
+        historyDirty = history.removeConfigured(router)
         historyPurge = !config.prefetch
         let restored = Self.restore(store, router, config)
         cachedTypes = Set(restored.keys.map(\.type))
@@ -326,21 +325,20 @@ public actor Resolver {
     func recordUses(now: Date = Date()) {
         let touched = cache.takeTouched()
         guard config.prefetch else { return }
-        for (key, entry) in touched where !key.dnssecOK && !RRType.dnssec.contains(key.type) && entry.isPositive {
-            if history.record(key, isInternal: router.isInternal(key.name), now: now) { historyDirty = true }
-        }
+        let keys = touched.compactMap { key, entry in !key.dnssecOK && !RRType.dnssec.contains(key.type) && entry.isPositive ? key : nil }
+        if history.record(keys, router, now: now) { historyDirty = true }
     }
 
     /// 刷新缺少、快过期或已经过期的常用域名，由 App 每分钟以及切换网络后调用。
     /// 每批最多 4 条，批次之间停顿，不会一下子发出大量查询。
     public func prefetch(now: Date = Date(), pause: Duration = .seconds(1)) async {
         recordUses(now: now)
-        guard config.prefetch, historyLoaded, !prefetching, !cache.paused else { return }
+        guard config.prefetch, !prefetching, !cache.paused else { return }
         prefetching = true
         defer { prefetching = false }
         prefetchAfter = prefetchAfter.filter { $0.value > now }
         let started = epoch
-        var due = history.frequent(now: now).filter { key in
+        var due = history.frequent(router, now: now).filter { key in
             prefetchAfter[key] == nil && needsPrefetch(key, now)
         }.prefix(100)
         // 断网时尽快停下，下一分钟再试。
@@ -359,7 +357,7 @@ public actor Resolver {
     }
 
     private func needsPrefetch(_ key: CacheKey, _ now: Date) -> Bool {
-        guard history.items[key] != nil, !Router.isCaptivePortal(key.name), router.mayPrefetch(key.name, wasInternal: history.isInternal(key)),
+        guard history.canRefresh(key, router), !Router.isCaptivePortal(key.name),
               flights[key] == nil, !refreshing.contains(key) else { return false }
         guard let entry = cache.update({ $0.peek(key) }) else { return true }
         let lifetime = entry.expiresAt.timeIntervalSince(entry.storedAt)
@@ -390,7 +388,7 @@ public actor Resolver {
             return true
         } catch {
             // 被取消或中途换了网络，不算这个域名失败。
-            if !Task.isCancelled, !(error is Rerouted), started == epoch, history.items[key] != nil { prefetchAfter[key] = Date().addingTimeInterval(300) }
+            if !Task.isCancelled, !(error is Rerouted), started == epoch, history.canRefresh(key, router) { prefetchAfter[key] = Date().addingTimeInterval(300) }
             return false
         }
     }
@@ -468,11 +466,6 @@ public actor Resolver {
         if started == epoch { savedRevision = max(savedRevision, current) }
     }
 
-    private func historySnapshot() -> SnapshotDisk.HistorySnapshot {
-        let partial = !historyLoaded && config.prefetch
-        return .init(history: history, clearedWhileLoading: partial ? loading?.cleared ?? [] : nil)
-    }
-
     private func saveHistory() async throws {
         if historyPurge {
             historyPurge = false
@@ -485,7 +478,7 @@ public actor Resolver {
         guard historyDirty else { return }
         historyDirty = false
         saveOrder += 1
-        do { try await disk.saveHistory(group: router.group, historySnapshot(), order: saveOrder) } catch {
+        do { try await disk.saveHistory(history, order: saveOrder) } catch {
             historyDirty = true
             throw error
         }
@@ -502,9 +495,9 @@ public actor Resolver {
         if config.prefetch, !newConfig.prefetch {
             // 关闭后不再保留使用历史，已经发出的提前刷新也不再写入。
             permits = permits.filter { !$0.value.isPrefetch }
-            historyVersion += 1
-            history = UsageHistory(); historyDirty = false; historyPurge = true
+            history = FrequentDomains(); historyDirty = false; historyPurge = true
         }
+        if history.removeConfigured(newRouter) { historyDirty = true }
         let identity = Self.identity(newRouter, newConfig)
         let changed = Self.identity(router, config) != identity || router.group != newRouter.group
         // 只改了缓存时间等设置时，在途的查询可以照常等到回答。
@@ -524,8 +517,6 @@ public actor Resolver {
         }
         let oldGroup = router.group
         let oldSnapshot = revision != savedRevision ? snapshot() : nil
-        let oldHistory = historyDirty ? historySnapshot() : nil
-        let changesGroup = router.group != newRouter.group
         // 先切换再等待磁盘，期间的查询已经属于新网络。
         revokeAll()
         let started = epoch
@@ -536,25 +527,11 @@ public actor Resolver {
         cache.replace(ClockCache(capacity: newConfig.cacheCapacity), newConfig)
         loading = SnapshotChanges()
         revision = 0; savedRevision = 0
-        historyDirty = false
-        if changesGroup { history = UsageHistory(); historyLoaded = false }
         // 先写完旧组：即使马上又切换网络，它的内容也不会漏存。
-        if oldSnapshot != nil || oldHistory != nil {
-            await disk.leave(group: oldGroup, snapshot: oldSnapshot, history: oldHistory, order: order)
-        }
-        if historyPurge { do { try await saveHistory() } catch { log.error("删除使用历史失败：\(error.localizedDescription)") } }
+        if let oldSnapshot { await disk.leave(group: oldGroup, snapshot: oldSnapshot, order: order) }
+        do { try await saveHistory() } catch { log.error("保存使用历史失败：\(error.localizedDescription)") }
         guard started == epoch else { return }
         defer { if started == epoch { loading = nil } }
-        if !historyLoaded {
-            let version = historyVersion
-            let loaded = (try? await disk.loadHistory(group: newRouter.group)) ?? UsageHistory()
-            guard started == epoch else { return }
-            // 读取期间可能刚关闭这项功能，以当前设置为准。
-            if config.prefetch, version == historyVersion {
-                for (key, item) in loaded.items where loading?.cleared.contains(key.name) != true { history.restore(key, item) }
-            }
-            historyLoaded = true
-        }
         do {
             let loaded = try await disk.load(group: newRouter.group, identity: identity)
             guard started == epoch else { return }
@@ -600,7 +577,7 @@ public actor Resolver {
         usage.upstreamQueries = stats.upstreamQueries
         usage.upstreamFailures = stats.upstreamFailures
         usage.prefetched = stats.prefetched
-        usage.frequentDomains = Set(history.frequent(now: now).map(\.name)).count
+        usage.frequentDomains = Set(history.frequent(router, now: now).map(\.name)).count
         usage.fileBytes = store.fileBytes(group: router.group)
         return usage
     }
@@ -634,8 +611,8 @@ public actor Resolver {
         let count = cache.update { $0.count }
         revokeAll()
         cache.replace(ClockCache(capacity: config.cacheCapacity), config)
-        // 清空时连使用历史一起忘掉；正在读取的旧历史也作废。
-        history = UsageHistory(); historyDirty = true; historyLoaded = true
+        // 清空时连使用历史一起忘掉；其他网络的内部域名不受影响。
+        history.removeAll(in: router.group); historyDirty = true
         revision += 1
         try await save()
         return tr("已清空当前组的 \(count) 条缓存", "Cleared \(plural(count, "cache entry", "cache entries")) for the current profile")

@@ -8,8 +8,6 @@ struct UsageHistory {
     struct Item {
         var score: Double
         var updated: Date
-        /// 是否曾由网络 DNS 按内部域名规则解析；旧版本的记录不知道来源，为 nil。
-        var isInternal: Bool? = nil
     }
 
     static let halfLife = 3 * 86_400.0
@@ -19,29 +17,18 @@ struct UsageHistory {
     static let refreshLimit = 500
 
     private(set) var items: [CacheKey: Item] = [:]
-    /// 任何一种记录走过内部规则，整个域名都算内部的。
-    private var internalNames: Set<DNSName> = []
-    func isInternal(_ key: CacheKey) -> Bool? { internalNames.contains(key.name) ? true : items[key]?.isInternal }
-
     private static func score(_ item: Item, _ now: Date) -> Double {
         item.score * pow(0.5, max(0, now.timeIntervalSince(item.updated)) / halfLife)
     }
     private static func hour(_ date: Date) -> Int { Int(date.timeIntervalSince1970) / 3600 }
 
     /// 返回 true 表示内容有变化。
-    mutating func record(_ key: CacheKey, isInternal: Bool = false, now: Date) -> Bool {
-        // 用内部规则解析过一次，就一直算内部域名。
-        if isInternal { internalNames.insert(key.name) }
-        let known = internalNames.contains(key.name)
+    mutating func record(_ key: CacheKey, now: Date) -> Bool {
         if let item = items[key] {
-            guard Self.hour(item.updated) != Self.hour(now) else {
-                guard known != item.isInternal else { return false }
-                items[key]?.isInternal = known
-                return true
-            }
-            items[key] = Item(score: Self.score(item, now) + 1, updated: now, isInternal: known)
+            guard Self.hour(item.updated) != Self.hour(now) else { return false }
+            items[key] = Item(score: Self.score(item, now) + 1, updated: now)
         } else {
-            items[key] = Item(score: 1, updated: now, isInternal: known)
+            items[key] = Item(score: 1, updated: now)
         }
         if items.count > Self.capacity { prune(now) }
         return true
@@ -49,68 +36,130 @@ struct UsageHistory {
     private mutating func prune(_ now: Date) {
         let kept = items.sorted { Self.score($0.value, now) > Self.score($1.value, now) }.prefix(Self.capacity * 9 / 10)
         items = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
-        internalNames.formIntersection(Set(items.keys.map(\.name)))
     }
-    /// 最常用的在前。
-    func frequent(now: Date) -> [CacheKey] {
+    /// 达到常用标准的域名及其分数，不排序。
+    func frequent(now: Date) -> [(key: CacheKey, score: Double)] {
         items.map { ($0.key, Self.score($0.value, now)) }.filter { $0.1 >= Self.threshold }
-            .sorted { $0.1 > $1.1 }.prefix(Self.refreshLimit).map(\.0)
+    }
+    mutating func remove(_ name: DNSName) { items = items.filter { $0.key.name != name } }
+    mutating func restore(_ key: CacheKey, _ item: Item) { items[key] = item }
+    /// 很久没用过的不再保存。
+    func remembered(now: Date) -> [CacheKey: Item] { items.filter { Self.score($0.value, now) >= 0.4 } }
+}
+
+/// 所有网络的常用域名。
+///
+/// 公共域名只有一份，换了网络也继续使用。配置文件里的内部域名不放进去，
+/// 而是按网络各存一份，只在对应的网络里提前刷新。
+struct FrequentDomains {
+    private(set) var shared = UsageHistory()
+    /// 以缓存组为键。配置删除后仍然保留，用来记住这些域名是内部的。
+    private(set) var internals: [String: UsageHistory] = [:]
+
+    init() {}
+    init(shared: UsageHistory, internals: [String: UsageHistory]) { self.shared = shared; self.internals = internals }
+
+    /// 返回 true 表示内容有变化。
+    mutating func record(_ keys: [CacheKey], _ router: Router, now: Date) -> Bool {
+        if keys.isEmpty { return false }
+        // 用内部规则解析过的域名，即使配置已经删除，也不当成公共域名。
+        let known = Set(internals.values.flatMap { $0.items.keys.map(\.name) })
+        var changed = false
+        for key in keys {
+            if router.isInternal(key.name) {
+                // 无法确认网络时只回答，不记录。
+                guard router.hasMatchedProfile else { continue }
+                if internals[router.group, default: UsageHistory()].record(key, now: now) { changed = true }
+            } else if !router.isConfigured(key.name), !known.contains(key.name) {
+                if shared.record(key, now: now) { changed = true }
+            }
+        }
+        return changed
+    }
+
+    /// 现在的网络里可以主动刷新这条记录。
+    func canRefresh(_ key: CacheKey, _ router: Router) -> Bool {
+        if router.isInternal(key.name) { return router.hasMatchedProfile && internals[router.group]?.items[key] != nil }
+        return shared.items[key] != nil && !router.isConfigured(key.name)
+    }
+    /// 现在的网络里可以刷新的常用域名，最常用的在前。
+    func frequent(_ router: Router, now: Date) -> [CacheKey] {
+        (shared.frequent(now: now) + (internals[router.group]?.frequent(now: now) ?? [])).filter { canRefresh($0.key, router) }
+            .sorted { $0.score > $1.score }.prefix(UsageHistory.refreshLimit).map(\.key)
+    }
+
+    /// 域名后来加进了配置，就从公共记录里去掉。返回 true 表示内容有变化。
+    mutating func removeConfigured(_ router: Router) -> Bool {
+        let names = Set(shared.items.keys.map(\.name)).filter(router.isConfigured)
+        names.forEach { shared.remove($0) }
+        return !names.isEmpty
     }
     mutating func remove(_ name: DNSName) {
-        items = items.filter { $0.key.name != name }
-        internalNames.remove(name)
+        shared.remove(name)
+        for group in internals.keys { internals[group]?.remove(name) }
     }
-    /// 并入之前保存的记录。读完之前可能已经有新的访问，两边的分数相加，但同一小时仍只算一次：
-    /// 保存过的内容可能已经包含这次访问，再读回来也不会重复加分。
-    mutating func restore(_ key: CacheKey, _ saved: Item) {
-        if saved.isInternal == true { internalNames.insert(key.name) }
-        guard let recent = items[key] else { items[key] = saved; return }
-        let isCounted = Self.hour(saved.updated) >= Self.hour(recent.updated)
-        let updated = max(saved.updated, recent.updated)
-        items[key] = Item(score: isCounted ? max(saved.score, recent.score) : Self.score(saved, updated) + recent.score,
-                          updated: updated, isInternal: internalNames.contains(key.name) ? true : recent.isInternal)
-    }
-    /// 很久没用过的不再保存。
-    func remembered(now: Date) -> [CacheKey: Item] {
-        var kept = items.filter { Self.score($0.value, now) >= 0.4 }
-        // 带标记的那条可能先被忘掉，把标记写到同名的其他记录上。
-        for key in kept.keys { kept[key]?.isInternal = isInternal(key) }
-        return kept
+    /// 清空公共记录和这个网络的内部记录。留下空记录，保存时才会删除对应的文件。
+    mutating func removeAll(in group: String) {
+        shared = UsageHistory()
+        internals[group] = UsageHistory()
     }
 }
 
 extension SnapshotStore {
     struct HistoryFile: Codable {
-        /// 第 1 版把域名存成文字，标签里的特殊字符无法准确还原；第 2 版改存线格式。
-        struct Item: Codable { var name: String?; var wire: Data?; let type: UInt16; let klass: UInt16; let score: Double; let updated: Date; let isInternal: Bool?
-            /// 磁盘内容要重新校验；第 1 版里带转义的名称不能确定原样，跳过。
-            var savedName: DNSName? {
-                if let wire {
-                    var reader = Reader(bytes: Array(wire))
-                    guard let name = try? reader.name(), reader.offset == wire.count else { return nil }
-                    return name
-                }
-                return name.flatMap { $0.contains("\\") ? nil : try? DNSName($0) }
+        struct Item: Codable { let wire: Data; let type: UInt16; let klass: UInt16; let score: Double; let updated: Date
+            /// 磁盘内容要重新校验。
+            var name: DNSName? {
+                var reader = Reader(bytes: Array(wire))
+                guard let name = try? reader.name(), reader.offset == wire.count else { return nil }
+                return name.lowercased
             }
         }
-        var version = 2
+        var version = 1
         let items: [Item]
     }
+    static let sharedHistory = "shared", internalPrefix = "internal:"
     func historyURL(_ group: String) -> URL { url(group, prefix: "history") }
 
-    /// 只删除本程序生成的历史文件。
-    func removeAllHistory() throws {
-        let files = FileManager.default
-        guard files.fileExists(atPath: directory.path) else { return }
-        for file in try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey]) where isHistory(file) { try files.removeItem(at: file) }
+    func save(_ domains: FrequentDomains) throws {
+        try saveHistory(group: Self.sharedHistory, domains.shared)
+        for (group, history) in domains.internals { try saveHistory(group: Self.internalPrefix + group, history) }
     }
 
-    /// 名称符合本程序的缓存组，而且是普通文件；包括已经删除的配置留下的。
-    private func isHistory(_ file: URL) -> Bool {
+    /// 读取所有网络的记录；某个文件损坏时不影响其他的。
+    /// 旧版本每个网络一个文件，公共域名和内部域名混在一起，直接删除，重新记录。
+    func loadFrequentDomains() throws -> FrequentDomains {
+        var shared = UsageHistory(), internals: [String: UsageHistory] = [:]
+        for file in try historyFiles() {
+            guard let group = historyGroup(file) else { continue }
+            if group == Self.sharedHistory {
+                shared = (try? loadHistory(group: group)) ?? shared
+            } else if group.hasPrefix(Self.internalPrefix) {
+                internals[String(group.dropFirst(Self.internalPrefix.count))] = try? loadHistory(group: group)
+            } else {
+                do { try FileManager.default.removeItem(at: file) } catch { log.error("删除旧的使用历史失败：\(error.localizedDescription)") }
+            }
+        }
+        return FrequentDomains(shared: shared, internals: internals)
+    }
+
+    /// 只删除本程序生成的历史文件。
+    func removeAllHistory() throws { for file in try historyFiles() { try FileManager.default.removeItem(at: file) } }
+
+    private func historyFiles() throws -> [URL] {
+        let files = FileManager.default
+        guard files.fileExists(atPath: directory.path) else { return [] }
+        return try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey]).filter { historyGroup($0) != nil }
+    }
+
+    /// 名称符合本程序的规则，而且是普通文件；包括旧版本的，以及已经删除的配置留下的。
+    private func historyGroup(_ file: URL) -> String? {
         let name = file.lastPathComponent
         guard name.hasPrefix("history-"), name.hasSuffix(".plist"), let group = String(name.dropFirst(8).dropLast(6)).removingPercentEncoding,
-              group == "default" || group.hasPrefix("profile:"), historyURL(group).lastPathComponent == name else { return false }
-        return (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+              [Self.sharedHistory, "default"].contains(group) || group.hasPrefix("profile:") || group.hasPrefix(Self.internalPrefix),
+              historyURL(group).lastPathComponent == name,
+              (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return nil }
+        return group
     }
 
     /// 没有内容时删除文件，不留下访问记录。
@@ -120,7 +169,7 @@ extension SnapshotStore {
             if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.removeItem(at: target) }
             return
         }
-        let items = kept.map { HistoryFile.Item(wire: Data($0.key.name.wire), type: $0.key.type, klass: $0.key.klass, score: $0.value.score, updated: $0.value.updated, isInternal: $0.value.isInternal) }
+        let items = kept.map { HistoryFile.Item(wire: Data($0.key.name.wire), type: $0.key.type, klass: $0.key.klass, score: $0.value.score, updated: $0.value.updated) }
         try write(HistoryFile(items: items), to: target)
     }
     func loadHistory(group: String) throws -> UsageHistory {
@@ -128,11 +177,11 @@ extension SnapshotStore {
         var history = UsageHistory()
         guard FileManager.default.fileExists(atPath: source.path) else { return history }
         let file = try PropertyListDecoder().decode(HistoryFile.self, from: Data(contentsOf: source))
-        guard file.version == 1 || file.version == 2 else { return history }
+        guard file.version == 1 else { return history }
         let now = Date()
         for item in file.items.prefix(UsageHistory.capacity) where item.updated <= now && item.score.isFinite {
-            guard let name = item.savedName?.lowercased else { continue }
-            history.restore(CacheKey(name: name, type: item.type, klass: item.klass, dnssecOK: false), .init(score: item.score, updated: item.updated, isInternal: item.isInternal))
+            guard let name = item.name else { continue }
+            history.restore(CacheKey(name: name, type: item.type, klass: item.klass, dnssecOK: false), .init(score: item.score, updated: item.updated))
         }
         return history
     }

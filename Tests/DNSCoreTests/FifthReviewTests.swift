@@ -176,7 +176,7 @@ extension FifthReviewTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         var history = UsageHistory()
         _ = history.record(CacheKey(try question("ok.example")), now: Date())
-        for group in ["default", "profile:old", "profile:宿舍 5G/a"] { try store.saveHistory(group: group, history) }
+        for group in ["shared", "default", "profile:old", "internal:profile:宿舍 5G/a"] { try store.saveHistory(group: group, history) }
         let link = dir.appendingPathComponent("history-profile%3Alink.plist")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: URL(fileURLWithPath: "/dev/null"))
         try store.removeAllHistory()

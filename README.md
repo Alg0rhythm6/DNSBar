@@ -13,7 +13,7 @@ DNSBar answers DNS queries on `127.0.0.1:53`, keeps the results in a local cache
 - **Fast upstreams**: queries all configured servers at once over DoH, UDP or TCP and uses the first valid answer.
 - **Persistent cache**: up to 1,000,000 entries, a configurable minimum TTL, optional use of expired entries while refreshing, and snapshots that survive restarts.
 - **Split DNS**: per-Wi-Fi profiles send internal domains to the network's own DNS. They are never sent to public servers.
-- **Background refresh**: refreshes the domains you use often before they expire.
+- **Background refresh**: refreshes the domains you use often before they expire. All networks share the history of public domains; internal domains are kept separately and refreshed only on their own network.
 - **Wi-Fi login pages**: `captive.apple.com` always goes to the current network's DNS. "Pause 5 min" sends every query there when a login page doesn't open.
 - **Safe takeover**: the original DNS setting is saved before it is changed, and restored when you quit, turn it off, or the app crashes.
 - English and Simplified Chinese interface.

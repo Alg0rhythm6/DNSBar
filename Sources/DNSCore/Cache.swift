@@ -165,7 +165,7 @@ struct SnapshotChanges: Sendable {
 actor SnapshotDisk {
     private let store: SnapshotStore
     private var written: [String: Int] = [:]
-    private var historyRemoved = 0
+    private var historyWritten = 0
     init(_ store: SnapshotStore) { self.store = store }
 
     struct Snapshot: Sendable {
@@ -196,37 +196,21 @@ actor SnapshotDisk {
         try store.save(group: group, identity: snapshot.identity, entries: entries)
         written[group] = order
     }
-    struct HistorySnapshot: Sendable {
-        let history: UsageHistory
-        /// nil 表示已加载完整历史，否则只合并未被清除的旧记录。
-        let clearedWhileLoading: Set<DNSName>?
-    }
-
-    func saveHistory(group: String, _ snapshot: HistorySnapshot, order: Int) throws {
-        guard order > max(historyRemoved, written["history:" + group] ?? 0) else { return }
-        var history = snapshot.history
-        if let cleared = snapshot.clearedWhileLoading {
-            let old = try store.loadHistory(group: group)
-            for (key, item) in old.items where !cleared.contains(key.name) { history.restore(key, item) }
-        }
-        try store.saveHistory(group: group, history)
-        written["history:" + group] = order
-    }
-    /// 离开一个缓存组时一次写完，之后再读回这一组不会读到旧内容。
-    func leave(group: String, snapshot: Snapshot?, history: HistorySnapshot?, order: Int) {
-        do { if let history { try saveHistory(group: group, history, order: order) } } catch { log.error("保存使用历史失败：\(error.localizedDescription)") }
-        do { if let snapshot { try save(group: group, snapshot: snapshot, order: order) } } catch {
-            log.error("切换前保存快照失败：\(error.localizedDescription)")
-        }
+    func saveHistory(_ domains: FrequentDomains, order: Int) throws {
+        guard order > historyWritten else { return }
+        try store.save(domains)
+        historyWritten = order
     }
     /// 删除所有网络的使用历史；在此之前排队的保存不会再把它写回来。
     func removeAllHistory(order: Int) throws {
-        historyRemoved = max(historyRemoved, order)
+        historyWritten = max(historyWritten, order)
         try store.removeAllHistory()
     }
-    func loadHistory(group: String) async throws -> UsageHistory {
-        await store.beforeHistoryLoad?()
-        return try store.loadHistory(group: group)
+    /// 离开一个缓存组时写完，之后再读回这一组不会读到旧内容。
+    func leave(group: String, snapshot: Snapshot, order: Int) {
+        do { try save(group: group, snapshot: snapshot, order: order) } catch {
+            log.error("切换前保存快照失败：\(error.localizedDescription)")
+        }
     }
     func load(group: String, identity: String) async throws -> [CacheEntry] {
         await store.beforeLoad?()
@@ -243,7 +227,6 @@ public struct SnapshotStore: Sendable {
     public let directory: URL
     /// 测试用：切换缓存组时，读取快照之前先等它完成。
     var beforeLoad: (@Sendable () async -> Void)?
-    var beforeHistoryLoad: (@Sendable () async -> Void)?
     public init(directory: URL) { self.directory = directory }
 
     func url(_ group: String, prefix: String = "cache") -> URL {

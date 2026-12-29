@@ -128,8 +128,8 @@ import os
         let p = try FakeUpstream { q,_ in q.errorResponse(RCode.servFail) }
         var h = UsageHistory()
         let q = try question("soon.example")
-        h.restore(CacheKey(q),.init(score:5,updated:Date(),isInternal:false))
-        try store.saveHistory(group:"default",h)
+        h.restore(CacheKey(q),.init(score:5,updated:Date()))
+        try store.saveHistory(group:"shared",h)
         let router = Router(pool:try p.pool)
         let t = Date().addingTimeInterval(-3540)
         try store.save(group:"default",identity:"ttl=3600\n"+router.identity,entries:[CacheEntry(reply(q),minimumTTL:3600,now:t)])

@@ -8,8 +8,8 @@ import os
 @Suite struct SecondReviewTests {
     func seed(_ dir: URL, _ name: String = "host.example", type: UInt16 = 1) throws {
         var h = UsageHistory()
-        h.restore(CacheKey(try question(name,type)), .init(score:10, updated:Date(), isInternal:false))
-        try SnapshotStore(directory:dir).saveHistory(group:"default",h)
+        h.restore(CacheKey(try question(name,type)), .init(score:10, updated:Date()))
+        try SnapshotStore(directory:dir).saveHistory(group:"shared",h)
     }
     func waitForFirst(_ u: FakeUpstream) async throws {
         for _ in 0..<150 where u.queries.isEmpty { try await Task.sleep(for:.milliseconds(5)) }
@@ -71,7 +71,7 @@ import os
         await r.update(config:c,router:Router(pool:try u.pool))
         await job.value
         #expect(await r.usage().fresh == 0)
-        #expect(!FileManager.default.fileExists(atPath:SnapshotStore(directory:dir).historyURL("default").path))
+        #expect(!FileManager.default.fileExists(atPath:SnapshotStore(directory:dir).historyURL("shared").path))
     }
 
     @Test func historyIsPrivateAcrossTypes() async throws {
@@ -80,9 +80,9 @@ import os
         let u = try FakeUpstream { q,_ in reply(q) }
         var h = UsageHistory()
         let name = "host.lab.example"
-        h.restore(CacheKey(try question(name,1)),.init(score:10, updated:Date(),isInternal:true))
-        h.restore(CacheKey(try question(name,28)),.init(score:10,updated:Date(),isInternal:false))
-        try SnapshotStore(directory:dir).saveHistory(group:"default",h)
+        h.restore(CacheKey(try question(name,1)),.init(score:10, updated:Date()))
+        h.restore(CacheKey(try question(name,28)),.init(score:10,updated:Date()))
+        try SnapshotStore(directory:dir).saveHistory(group:"internal:profile:lab",h)
         let r = try resolver(u,directory:dir)
         await r.prefetch(pause:.zero)
         let sent = u.queries.map { $0.questions[0].type }
@@ -96,8 +96,8 @@ import os
         let name = DNSName(wire:[3,97,46,98,3,108,97,98,0])
         let key = CacheKey(Message.query(name,type:1))
         h.restore(key,.init(score:5,updated:Date()))
-        try store.saveHistory(group:"default",h)
-        let after = try store.loadHistory(group:"default")
+        try store.saveHistory(group:"shared",h)
+        let after = try store.loadHistory(group:"shared")
         #expect(after.items.keys.first?.name.wire == name.wire)
     }
 
@@ -250,24 +250,10 @@ extension SecondReviewTests {
     @Test func damagedOrAmbiguousHistoryNamesAreSkipped() throws {
         let dir = temporary(), store = SnapshotStore(directory: dir)
         defer { try? FileManager.default.removeItem(at: dir) }
-        func item(_ name: String?, _ wire: [UInt8]?) -> SnapshotStore.HistoryFile.Item {
-            .init(name: name, wire: wire.map { Data($0) }, type: 1, klass: 1, score: 5, updated: Date(), isInternal: nil)
-        }
-        let items = [item("ok.example", nil), item("a\\046b.example", nil), item(nil, [3, 97]), item(nil, []), item(nil, [1, 97, 0, 9]), item(nil, [0xC0, 0]), item(nil, [1, 97, 0])]
-        try store.write(SnapshotStore.HistoryFile(items: items), to: store.historyURL("default"))
-        #expect(Set(try store.loadHistory(group: "default").items.keys.map(\.name.description)) == ["ok.example", "a"])
-    }
-    /// 带内部标记的那条先被忘掉后，同名的其他记录仍受保护。
-    @Test func internalMarkOutlivesItsRecord() throws {
-        let dir = temporary(), store = SnapshotStore(directory: dir)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        var h = UsageHistory()
-        let a = CacheKey(try question("host.lab.example")), aaaa = CacheKey(try question("host.lab.example", 28))
-        h.restore(a, .init(score: 0.1, updated: Date(), isInternal: true))
-        h.restore(aaaa, .init(score: 9, updated: Date(), isInternal: false))
-        try store.saveHistory(group: "default", h)
-        let loaded = try store.loadHistory(group: "default")
-        #expect(loaded.items.count == 1 && loaded.isInternal(aaaa) == true)
+        let wires: [[UInt8]] = [[3, 97], [], [1, 97, 0, 9], [0xC0, 0], [1, 97, 0]]
+        let items = wires.map { SnapshotStore.HistoryFile.Item(wire: Data($0), type: 1, klass: 1, score: 5, updated: Date()) }
+        try store.write(SnapshotStore.HistoryFile(items: items), to: store.historyURL("shared"))
+        #expect(Set(try store.loadHistory(group: "shared").items.keys.map(\.name.description)) == ["a"])
     }
     /// 换网络还在读旧历史时关闭功能，旧历史不能再回来。
     @Test func turningOffWhileLoadingLeavesNoHistory() async throws {
@@ -283,15 +269,15 @@ extension SecondReviewTests {
         func router(_ ssid: String) throws -> Router { var n = NetworkContext(); n.ssid = ssid; return try Router(config: on, network: n) }
         for _ in 0..<20 {
             var h = UsageHistory()
-            for i in 0..<300 { h.restore(CacheKey(try question("h\(i).example")), .init(score: 9, updated: Date(), isInternal: false)) }
-            try store.saveHistory(group: "profile:B", h)
+            for i in 0..<300 { h.restore(CacheKey(try question("h\(i).example")), .init(score: 9, updated: Date())) }
+            try store.saveHistory(group: "shared", h)
             let r = Resolver(config: on, router: try router("A"), store: store), b = try router("B")
             async let first: Void = r.update(config: on, router: b)
             async let second: Void = r.update(config: off, router: b)
             _ = await (first, second)
             await r.update(config: off, router: b)
             #expect(await r.usage().frequentDomains == 0)
-            #expect(!FileManager.default.fileExists(atPath: store.historyURL("profile:B").path))
+            #expect(!FileManager.default.fileExists(atPath: store.historyURL("shared").path))
         }
     }
     @Test func unreadableCopiesAreReusedAndBounded() throws {

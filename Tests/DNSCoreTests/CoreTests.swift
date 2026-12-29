@@ -465,9 +465,9 @@ func resolver(_ upstream: FakeUpstream, _ change: (inout Config) -> Void = { _ i
         for _ in 0..<100 { _ = history.record(busy, now: now) }
         #expect(history.frequent(now: now).isEmpty)
         for _ in 0..<2 { now += hour; _ = history.record(busy, now: now) }
-        #expect(history.frequent(now: now) == [busy])
+        #expect(history.frequent(now: now).map(\.key) == [busy])
         for day in 1...5 { _ = history.record(daily, now: now + Double(day) * 24 * hour) }
-        #expect(history.frequent(now: now + 5 * 24 * hour) == [daily])
+        #expect(history.frequent(now: now + 5 * 24 * hour).map(\.key) == [daily])
         #expect(history.remembered(now: now + 60 * 24 * hour).isEmpty)
         for index in 0..<3000 { _ = history.record(CacheKey(try question("h\(index).example.com")), now: now) }
         #expect(history.items.count <= UsageHistory.capacity)
@@ -507,7 +507,7 @@ func resolver(_ upstream: FakeUpstream, _ change: (inout Config) -> Void = { _ i
     @Test func historySurvivesRestartAndIsDeletedOnRequest() async throws {
         let upstream = try FakeUpstream { query, _ in reply(query) }, directory = temporary()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let first = try resolver(upstream, directory: directory), file = SnapshotStore(directory: directory).historyURL("default")
+        let first = try resolver(upstream, directory: directory), file = SnapshotStore(directory: directory).historyURL("shared")
         try await used(first)
         try await first.save()
         #expect((try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int) == 0o600)
@@ -556,7 +556,7 @@ func resolver(_ upstream: FakeUpstream, _ change: (inout Config) -> Void = { _ i
         #expect(upstream.queries.count == 28)
         #expect(await resolver.usage().fresh == 12)
     }
-    @Test func historyFollowsTheNetwork() async throws {
+    @Test func publicHistoryIsSharedByAllNetworks() async throws {
         let upstream = try FakeUpstream { query, _ in reply(query) }, directory = temporary()
         defer { try? FileManager.default.removeItem(at: directory) }
         var config = Config(), home = NetworkContext(), cafe = NetworkContext()
@@ -566,7 +566,7 @@ func resolver(_ upstream: FakeUpstream, _ change: (inout Config) -> Void = { _ i
         let resolver = Resolver(config: config, router: try Router(config: config, network: home), store: SnapshotStore(directory: directory))
         try await used(resolver)
         await resolver.update(config: config, router: try Router(config: config, network: cafe))
-        #expect(await resolver.usage().frequentDomains == 0)
+        #expect(await resolver.usage().frequentDomains == 1)
         await resolver.update(config: config, router: try Router(config: config, network: home))
         #expect(await resolver.usage().frequentDomains == 1)
     }

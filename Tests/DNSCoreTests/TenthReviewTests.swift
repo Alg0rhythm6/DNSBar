@@ -22,8 +22,8 @@ import HelperShared
         let router = try Router(config: c, network: net, networkPool: local.pool)
         let key = CacheKey(try question("hr.corp.example"))
         var h = UsageHistory()
-        h.restore(key, .init(score: 5, updated: Date(), isInternal: true))
-        try store.saveHistory(group: router.group, h)
+        h.restore(key, .init(score: 5, updated: Date()))
+        try store.saveHistory(group: "internal:" + router.group, h)
         let r = Resolver(config: c, router: router, store: store)
         await r.prefetch(pause: .zero)
         #expect(local.queries.count == (matched ? 1 : 0))
@@ -170,12 +170,12 @@ import HelperShared
         #expect(backend.servers == ["192.0.2.1"] && !t.isPending)
     }
 
-    @Test func clearDuringHistoryLoadThenLeave() async throws {
+    @Test func clearWhileSwitchingThenLeave() async throws {
         let dir = temporary(), gate = AsyncStream<Void>.makeStream(), ready = AsyncStream<Void>.makeStream()
         defer { gate.continuation.finish(); try? FileManager.default.removeItem(at: dir) }
         var store = SnapshotStore(directory: dir)
         let first = OSAllocatedUnfairLock(initialState: true)
-        store.beforeHistoryLoad = {
+        store.beforeLoad = {
             guard first.withLock({ value in defer { value = false }; return value }) else { return }
             ready.continuation.finish()
             for await _ in gate.stream {}
@@ -188,8 +188,8 @@ import HelperShared
         let initial = Router(pool: try upstream.pool)
         let drop = CacheKey(try question("drop.corp.example")), keep = CacheKey(try question("keep.corp.example"))
         var history = UsageHistory()
-        for key in [drop, keep] { history.restore(key, .init(score: 5, updated: Date(), isInternal: true)) }
-        try store.saveHistory(group: target.group, history)
+        for key in [drop, keep] { history.restore(key, .init(score: 5, updated: Date())) }
+        try store.saveHistory(group: "internal:" + target.group, history)
         let r = Resolver(config: c, router: initial, store: store)
         let switching = Task { await r.update(config: c, router: target) }
         for await _ in ready.stream {}
@@ -199,8 +199,8 @@ import HelperShared
         await r.update(config: c, router: initial)
         gate.continuation.finish()
         await switching.value
-        let saved = try store.loadHistory(group: target.group)
-        #expect(Set(saved.items.keys) == [keep, CacheKey(newQuery)])
+        let saved = try store.loadFrequentDomains()
+        #expect(Set(try #require(saved.internals[target.group]).items.keys) == [keep, CacheKey(newQuery)])
         await r.update(config: c, router: target)
         await r.prefetch(pause: .zero)
         #expect(!upstream.queries.contains { CacheKey($0) == drop })

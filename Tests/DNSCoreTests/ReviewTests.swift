@@ -15,19 +15,19 @@ import Testing
         let dir = temporary(), store = SnapshotStore(directory: dir)
         defer { try? FileManager.default.removeItem(at: dir) }
         let router = try Router(config: Config(), network: NetworkContext())
-        try seed(store, "default")
-        try seed(store, "profile:campus")
+        try seed(store, "shared")
+        try seed(store, "internal:profile:campus")
         let r = Resolver(config: Config(), router: router, store: store)
         var c = Config()
         c.prefetch = false
         await r.update(config: c, router: router)
-        #expect(!FileManager.default.fileExists(atPath: store.historyURL("default").path))
-        #expect(!FileManager.default.fileExists(atPath: store.historyURL("profile:campus").path))
+        #expect(!FileManager.default.fileExists(atPath: store.historyURL("shared").path))
+        #expect(!FileManager.default.fileExists(atPath: store.historyURL("internal:profile:campus").path))
     }
     @Test func flushNextBatch() async throws {
         let dir = temporary(), store = SnapshotStore(directory: dir)
         defer { try? FileManager.default.removeItem(at: dir) }
-        try seed(store, "default", count: 5)
+        try seed(store, "shared", count: 5)
         let u = try FakeUpstream { q,_ in reply(q) }
         let r = try resolver(u, directory: dir)
         let job = Task { await r.prefetch(pause: .seconds(1)) }
@@ -110,7 +110,7 @@ extension ReviewTests {
         n.dnsServers = [IPAddress("192.0.2.1")!]
         let before = try Router(config:c,network:n)
         try #require(before.select(DNSName("host0.example")).identity == "udp://192.0.2.1")
-        try seed(store,before.group)
+        try seed(store,"internal:" + before.group)
         let r = Resolver(config:c,router:before,store:store)
         n.ssid = "elsewhere"
         await r.update(config:c,router:try Router(config:c,network:n))
@@ -149,18 +149,24 @@ extension ReviewTests {
         let dir = temporary(), store = SnapshotStore(directory: dir)
         defer { try? FileManager.default.removeItem(at: dir) }
         var history = UsageHistory()
-        for hour in 0..<4 { _ = history.record(CacheKey(try question("host.lab.example")), isInternal: hour == 0, now: Date().addingTimeInterval(Double(hour - 4) * 3600)) }
-        try store.saveHistory(group: "default", history)
+        for hour in 0..<4 { _ = history.record(CacheKey(try question("host.lab.example")), now: Date().addingTimeInterval(Double(hour - 4) * 3600)) }
+        try store.saveHistory(group: "internal:profile:lab", history)
         // 配置已经删除，只能依靠历史里保存的来源。
         let u = try FakeUpstream { q, _ in reply(q) }, r = try resolver(u, directory: dir)
-        #expect(await r.usage().frequentDomains == 1)
+        #expect(await r.usage().frequentDomains == 0)
         await r.prefetch(pause: .zero)
         #expect(u.queries.isEmpty)
+        // 之后用户自己通过公共上游访问，也不会变成公共常用域名。
+        for hours in [-3.0, -2, -1] {
+            _ = await r.answer(try question("host.lab.example"))
+            await r.recordUses(now: Date().addingTimeInterval(hours * 3600))
+        }
+        #expect(await r.usage().frequentDomains == 0)
     }
     @Test func userQueriesAfterClearingAreKept() async throws {
         let dir = temporary(), store = SnapshotStore(directory: dir)
         defer { try? FileManager.default.removeItem(at: dir) }
-        try seed(store, "default", count: 5)
+        try seed(store, "shared", count: 5)
         let u = try FakeUpstream { q, _ in reply(q) }, r = try resolver(u, directory: dir)
         let job = Task { await r.prefetch(pause: .seconds(0.5)) }
         for _ in 0..<100 where u.queries.count < 4 { try await Task.sleep(for: .milliseconds(5)) }
