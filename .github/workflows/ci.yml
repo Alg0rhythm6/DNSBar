@@ -34,8 +34,9 @@ jobs:
       - run: swift --version
       - name: Build
         run: swift build --build-tests ${{ matrix.flags }}
+      # Many tests measure time. Running them all at once on a runner with few cores delays them too much.
       - name: Test
-        run: swift test --skip-build ${{ matrix.flags }}
+        run: swift test --skip-build --no-parallel ${{ matrix.flags }}
 
   app:
     name: Build app

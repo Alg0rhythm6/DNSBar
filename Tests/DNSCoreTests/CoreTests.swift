@@ -69,6 +69,12 @@ final class FakeUpstream: @unchecked Sendable {
     var pool: UpstreamPool { get throws { try UpstreamPool([Upstream("udp://127.0.0.1:\(port)", timeout: 2)]) } }
 }
 
+/// TCP 随机得到的端口，同号的 UDP 端口可能正被别的程序使用，换一个再试。
+func localServer(_ resolver: Resolver) throws -> DNSServer {
+    for _ in 0..<20 { if let server = try? DNSServer(port: 0, resolver: resolver) { return server } }
+    return try DNSServer(port: 0, resolver: resolver)
+}
+
 func reply(_ query: Message, rcode: UInt16 = 0, ttl: UInt32 = 60, count: Int = 1) -> Message {
     var message = query.errorResponse(rcode)
     if rcode == 0 { message.answers = (0..<count).map { Record(name: query.questions[0].name, type: RRType.a, ttl: ttl, data: [10, 0, UInt8($0 >> 8), UInt8($0 & 255)]) } }
@@ -582,7 +588,7 @@ func resolver(_ upstream: FakeUpstream, _ change: (inout Config) -> Void = { _ i
 @Suite struct ServerTests {
     @Test func manyUDPClientsGetTheirOwnAnswersAndStopIsSafe() async throws {
         let upstream = try FakeUpstream(delay: 0.01) { query, _ in reply(query) }
-        let server = try DNSServer(port: 0, resolver: try resolver(upstream))
+        let server = try localServer(try resolver(upstream))
         server.start()
         // 命中和未命中混在一起；用普通套接字，避免大量系统网络连接拖慢同时运行的计时测试。
         let port = server.port
@@ -607,7 +613,7 @@ func resolver(_ upstream: FakeUpstream, _ change: (inout Config) -> Void = { _ i
     @Test func stoppingTwiceDoesNotCloseReusedDescriptors() async throws {
         let upstream = try FakeUpstream { query, _ in reply(query) }
         for starts in [true, false] {
-            let server = try DNSServer(port: 0, resolver: try resolver(upstream))
+            let server = try localServer(try resolver(upstream))
             if starts { server.start() }
             server.stop()
             try await Task.sleep(for: .seconds(0.1))
@@ -622,7 +628,7 @@ func resolver(_ upstream: FakeUpstream, _ change: (inout Config) -> Void = { _ i
 
     @Test func udpTruncatesAndTCPReturnsEverything() async throws {
         let upstream = try FakeUpstream { query, tcp in tcp ? reply(query, count: 200) : { var short = reply(query, count: 0); short.truncated = true; return short }() }
-        let server = try DNSServer(port: 0, resolver: try resolver(upstream))
+        let server = try localServer(try resolver(upstream))
         server.start()
         defer { server.stop() }
         let query = try question("big.example.com")
@@ -638,7 +644,7 @@ func resolver(_ upstream: FakeUpstream, _ change: (inout Config) -> Void = { _ i
         let upstream = try FakeUpstream { query, _ in reply(query) }, resolver = try resolver(upstream)
         // 释放后的端口可能马上被别的程序随机用到，换端口再试；真的没有释放时每次都会失败。
         for attempt in 1...5 {
-            let first = try DNSServer(port: 0, resolver: resolver)
+            let first = try localServer(resolver)
             first.start()
             #expect(DNSServer.isListening(port: first.port))
             #expect(throws: DNSError.self) { try DNSServer(port: first.port, resolver: resolver) }

@@ -145,7 +145,10 @@ actor SnapshotDisk {
         try store.removeAllHistory()
     }
     func loadHistory(group: String) throws -> UsageHistory { try store.loadHistory(group: group) }
-    func load(group: String, identity: String) throws -> [CacheEntry] { try store.load(group: group, identity: identity) }
+    func load(group: String, identity: String) async throws -> [CacheEntry] {
+        await store.beforeLoad?()
+        return try store.load(group: group, identity: identity)
+    }
 }
 
 /// 每个缓存组一个文件，整体原子替换。
@@ -155,6 +158,8 @@ public struct SnapshotStore: Sendable {
     struct File: Codable { var version = 2; let identity: String; let items: [Item] }
 
     public let directory: URL
+    /// 测试用：切换缓存组时，读取快照之前先等它完成。
+    var beforeLoad: (@Sendable () async -> Void)?
     public init(directory: URL) { self.directory = directory }
 
     func url(_ group: String, prefix: String = "cache") -> URL {

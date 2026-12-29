@@ -156,7 +156,9 @@ extension SixthReviewTests {
     }
     /// 读取快照期间得知域名不存在，快照里它的其他类型也不再恢复。
     @Test func goneWhileLoadingCoversEveryType() async throws {
-        let dir = temporary(), store = SnapshotStore(directory: dir)
+        let dir = temporary(), gate = AsyncStream<Void>.makeStream()
+        var store = SnapshotStore(directory: dir)
+        store.beforeLoad = { for await _ in gate.stream {} }
         defer { try? FileManager.default.removeItem(at: dir) }
         let before = try FakeUpstream { q, _ in reply(q) }, after = try FakeUpstream { q, _ in
             var n = q.errorResponse(RCode.nxDomain)
@@ -166,16 +168,14 @@ extension SixthReviewTests {
         let target = Router(pool: try after.pool), old = try question("gone.example", 44)
         var positive = reply(old)
         positive.answers = [Record(name: old.questions[0].name, type: 44, ttl: 60, data: [1, 2, 3])]
-        let entries = try (0..<40_000).map { CacheEntry(reply(try question("n\($0).example")), minimumTTL: 3600) } + [CacheEntry(positive, minimumTTL: 3600)]
+        let entries = [CacheEntry(reply(try question("n7.example")), minimumTTL: 3600), CacheEntry(positive, minimumTTL: 3600)]
         try store.save(group: "default", identity: "ttl=3600\n" + target.identity, entries: entries)
         let r = Resolver(config: Config(), router: Router(pool: try before.pool), store: store)
-        let finished = OSAllocatedUnfairLock(initialState: false)
-        let switching = Task { await r.update(config: Config(), router: target); finished.withLock { $0 = true } }
+        let switching = Task { await r.update(config: Config(), router: target) }
         for index in 0..<2000 where after.queries.isEmpty { _ = await r.answer(try question("probe\(index).test")) }
         #expect(await r.answer(try question("gone.example")).rcode == RCode.nxDomain)
-        let interleaved = finished.withLock { !$0 }
+        gate.continuation.finish()
         await switching.value
-        #expect(interleaved, "查询没有落在读取期间，这次没有测到")
         #expect(r.cachedAnswer(old) == nil)
         #expect(r.cachedAnswer(try question("n7.example")) != nil)
     }
