@@ -60,9 +60,15 @@ struct UsageHistory {
         items = items.filter { $0.key.name != name }
         internalNames.remove(name)
     }
-    mutating func restore(_ key: CacheKey, _ item: Item) {
-        if item.isInternal == true { internalNames.insert(key.name) }
-        if items[key] == nil { items[key] = item }
+    /// 并入之前保存的记录。读完之前可能已经有新的访问，两边的分数相加，但同一小时仍只算一次：
+    /// 保存过的内容可能已经包含这次访问，再读回来也不会重复加分。
+    mutating func restore(_ key: CacheKey, _ saved: Item) {
+        if saved.isInternal == true { internalNames.insert(key.name) }
+        guard let recent = items[key] else { items[key] = saved; return }
+        let isCounted = Self.hour(saved.updated) >= Self.hour(recent.updated)
+        let updated = max(saved.updated, recent.updated)
+        items[key] = Item(score: isCounted ? max(saved.score, recent.score) : Self.score(saved, updated) + recent.score,
+                          updated: updated, isInternal: internalNames.contains(key.name) ? true : recent.isInternal)
     }
     /// 很久没用过的不再保存。
     func remembered(now: Date) -> [CacheKey: Item] {
