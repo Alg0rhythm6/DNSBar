@@ -88,6 +88,13 @@ struct FrequentDomains {
             .sorted { $0.score > $1.score }.prefix(UsageHistory.refreshLimit).map(\.key)
     }
 
+    /// 现在的网络里用过、但还没有达到常用标准的域名数。
+    func learningCount(_ router: Router, now: Date) -> Int {
+        let histories = [shared, internals[router.group] ?? UsageHistory()]
+        func names(_ keys: [CacheKey]) -> Set<DNSName> { Set(keys.filter { canRefresh($0, router) }.map(\.name)) }
+        return names(histories.flatMap { $0.remembered(now: now).keys }).subtracting(names(histories.flatMap { $0.frequent(now: now).map(\.key) })).count
+    }
+
     /// 域名后来加进了配置，就从公共记录里去掉。返回 true 表示内容有变化。
     mutating func removeConfigured(_ router: Router) -> Bool {
         let names = Set(shared.items.keys.map(\.name)).filter(router.isConfigured)

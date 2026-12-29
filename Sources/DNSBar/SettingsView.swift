@@ -114,7 +114,15 @@ struct SettingsView: View {
             Section {
                 Toggle(tr("提前刷新常用域名", "Refresh frequently used domains early"), isOn: $draft.prefetch)
                 if model.config.prefetch {
-                    LabeledContent(tr("常用域名 / 本次启动后已刷新", "Frequent domains / refreshed since launch"), value: "\(model.usage.frequentDomains) / \(model.usage.prefetched)")
+                    LabeledContent {
+                        Text(tr("\(model.usage.frequentDomains) 个", "\(model.usage.frequentDomains)"))
+                    } label: {
+                        Text(tr("常用域名", "Frequent domains"))
+                        if model.usage.learningDomains > 0 {
+                            Text(tr("另有 \(model.usage.learningDomains) 个正在积累，在 3 个不同的小时里用过就算常用", "\(model.usage.learningDomains) more being learned. A domain counts after use in 3 different hours"))
+                        }
+                    }
+                    LabeledContent(tr("本次启动后已提前刷新", "Refreshed early since launch"), value: tr("\(model.usage.prefetched) 次", plural(model.usage.prefetched, "time", "times")))
                 }
             } footer: {
                 note(tr("根据你的使用历史，在快过期时或切换网络后，在后台慢慢更新。公共域名的使用历史所有网络共用；“DNS 分流”里的内部域名按网络另外保存，只在对应的网络里更新。历史只保存在本机，退出 App 不会丢失；关掉这个开关会全部删除，清空缓存会删除公共的和当前网络的。低电量模式下暂停。", "Based on your usage history, entries are updated slowly in the background shortly before they expire or after you change networks. All networks share the history of public domains. Internal domains from DNS Routing are kept separately for each network and updated only there. The history stays on this Mac and survives quitting the app. Turning this off deletes all of it; clearing the cache deletes the shared history and that of the current network. Paused in Low Power Mode."))

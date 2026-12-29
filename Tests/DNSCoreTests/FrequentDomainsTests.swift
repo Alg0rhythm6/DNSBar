@@ -82,6 +82,23 @@ import Testing
         #expect(Self.names(try load().shared) == ["www.example"])
     }
 
+    /// 正在积累的数量按域名计，不含已经常用的，也不含别的网络的内部域名。
+    @Test func countsDomainsStillBeingLearned() async throws {
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let open = try FakeUpstream { q, _ in reply(q) }, c = Self.config(open)
+        var shared = try Self.history(["often.example"])
+        for (name, type) in [("often.example", RRType.aaaa), ("once.example", RRType.a), ("once.example", RRType.aaaa), ("two.example", RRType.a)] {
+            shared.restore(CacheKey(try question(name, type)), .init(score: 1, updated: Date()))
+        }
+        try store.save(FrequentDomains(shared: shared, internals: ["profile:Office": try Self.history(["hr.corp.example"], score: 1), "profile:Lab": try Self.history(["pc.lab.example"], score: 1)]))
+        let r = Resolver(config: c, router: try Self.router(c, "Office", open), store: store)
+        var usage = await r.usage()
+        #expect(usage.frequentDomains == 1 && usage.learningDomains == 3)
+        await r.update(config: c, router: try Self.router(c, "Cafe", open))
+        usage = await r.usage()
+        #expect(usage.frequentDomains == 1 && usage.learningDomains == 2)
+    }
+
     @Test func clearingAndTurningOff() async throws {
         defer { try? FileManager.default.removeItem(at: dir) }
         let open = try FakeUpstream { q, _ in reply(q) }

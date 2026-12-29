@@ -59,8 +59,8 @@ public struct Usage: Sendable {
     public var fresh = 0, stale = 0, capacity = 0
     public var total = Counters(), recent = Counters()
     public var upstreamQueries = 0, upstreamFailures = 0
-    /// 常用域名数，以及本次启动后提前刷新的次数。
-    public var frequentDomains = 0, prefetched = 0
+    /// 当前网络里的常用域名数、用过但还不够常用的域名数，以及本次启动后提前刷新的次数。
+    public var frequentDomains = 0, learningDomains = 0, prefetched = 0
     public var fileBytes = 0
     public init() {}
 }

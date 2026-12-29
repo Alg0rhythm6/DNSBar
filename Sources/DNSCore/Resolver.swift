@@ -578,6 +578,7 @@ public actor Resolver {
         usage.upstreamFailures = stats.upstreamFailures
         usage.prefetched = stats.prefetched
         usage.frequentDomains = Set(history.frequent(router, now: now).map(\.name)).count
+        usage.learningDomains = history.learningCount(router, now: now)
         usage.fileBytes = store.fileBytes(group: router.group)
         return usage
     }
