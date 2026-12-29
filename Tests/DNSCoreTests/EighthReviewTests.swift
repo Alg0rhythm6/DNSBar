@@ -1,6 +1,7 @@
 import Foundation
+import SystemConfiguration
 import Testing
-import HelperShared
+@testable import HelperShared
 @testable import DNSCore
 
 @Suite struct EighthReviewTests {
@@ -115,5 +116,41 @@ import HelperShared
         c.syncInterval += 10
         await r.update(config: c, router: router)
         #expect(r.cachedAnswer(q) != nil)
+    }
+}
+
+extension EighthReviewTests {
+    /// 没有编号的旧备份：名称唯一时，仍指向本机就恢复，已被改成别的地址就清掉备份；有同名服务时保留。
+    @Test(arguments: [(["127.0.0.1"], false), (["9.9.9.9"], false), (["9.9.9.9"], true)])
+    func legacyBackupWithRealSettings(current: [String], duplicated: Bool) throws {
+        let dir = temporary(), file = dir.appendingPathComponent("preferences.plist"), backup = dir.appendingPathComponent("backup.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let service: [String: Any] = [
+            "UserDefinedName": "Wi-Fi", "DNS": ["ServerAddresses": current], "IPv4": ["ConfigMethod": "DHCP"],
+            "Interface": ["DeviceName": "en0", "Hardware": "AirPort", "Type": "Ethernet", "UserDefinedName": "Wi-Fi"],
+        ]
+        func location(_ id: String) -> [String: Any] {
+            ["UserDefinedName": id, "Network": ["Service": [id: ["__LINK__": "/NetworkServices/\(id)"]], "Global": ["IPv4": ["ServiceOrder": [id]]]]]
+        }
+        let ids = duplicated ? ["A", "B"] : ["A"]
+        let settings: [String: Any] = [
+            "CurrentSet": "/Sets/A", "Sets": Dictionary(uniqueKeysWithValues: ids.map { ($0, location($0)) }),
+            "NetworkServices": Dictionary(uniqueKeysWithValues: ids.map { ($0, service) }),
+        ]
+        try PropertyListSerialization.data(fromPropertyList: settings, format: .xml, options: 0).write(to: file)
+        try JSONEncoder().encode(DNSBackup(service: "Wi-Fi", servers: ["192.0.2.1"])).write(to: backup)
+        let system = SystemDNS(draft: try #require(SCPreferencesCreate(nil, "test" as CFString, file.path as CFString)))
+        let takeover = Takeover(backup: backup, backend: system)
+        if duplicated {
+            #expect(throws: TakeoverError.self) { try takeover.restore() }
+            #expect(try takeover.isPending && system.read("A") == current && system.read("B") == current)
+        } else {
+            try takeover.restore()
+            #expect(try !takeover.isPending && system.read("A") == (current == ["127.0.0.1"] ? ["192.0.2.1"] : current))
+            // 之后能重新接管。
+            try takeover.activate("Wi-Fi")
+            #expect(try system.read("A") == ["127.0.0.1"])
+        }
     }
 }

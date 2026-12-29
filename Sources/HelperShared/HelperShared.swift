@@ -50,6 +50,7 @@ public protocol DNSBackend {
     /// 在同一把锁内比较和写入。值已变化时返回 false，不覆盖其他程序的修改。
     /// 即使目标值已经提交，也要重新应用，以便从上次应用失败中恢复。
     func write(_ id: String, _ servers: [String], expecting: [String]) throws -> Bool
+    /// 旧备份没有编号，只能按名称查找。名称在所有网络位置中不唯一时返回 nil，因为无法确定是哪一个。
     func legacyServiceID(of name: String) throws -> String?
 }
 
@@ -86,11 +87,10 @@ public struct SystemDNS: DNSBackend {
         return id
     }
 
-    // 旧备份没有编号。只能在所有位置中唯一、仍指向本机时迁移。
     public func legacyServiceID(of name: String) throws -> String? {
         guard let all = SCNetworkServiceCopyAll(try open()) as? [SCNetworkService] else { throw Self.unreadable }
         let matches = all.filter { SCNetworkServiceGetName($0) as String? == name }
-        guard matches.count == 1, addresses(matches[0]) == Takeover.local else { return nil }
+        guard matches.count == 1 else { return nil }
         return SCNetworkServiceGetServiceID(matches[0]) as String?
     }
 
