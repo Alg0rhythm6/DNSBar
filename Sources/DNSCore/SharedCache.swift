@@ -64,6 +64,10 @@ final class SharedCache: @unchecked Sendable {
         eachChunk { cache, range in result += cache.takeTouched(in: range) }
         return result
     }
+    func limitFailureTTL(_ seconds: Int) {
+        let now = Date()
+        eachChunk { cache, range in cache.limitFailureTTL(seconds, now: now, in: range) }
+    }
     func removeAll(where shouldRemove: (CacheEntry) -> Bool) {
         eachChunk { cache, range in cache.removeAll(in: range, where: shouldRemove) }
     }

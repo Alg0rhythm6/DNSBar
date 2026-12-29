@@ -115,8 +115,10 @@ import os
         func serviceID(of name: String) -> String { name }
         var servers = ["192.0.2.10"]
         func read(_ service:String) throws -> [String]? { servers }
-        func write(_ service:String,_ list:[String]) throws {
+        func write(_ service: String, _ list: [String], expecting: [String]) throws -> Bool {
+            guard servers == expecting else { return false }
             servers = list == ["127.0.0.1"] ? ["192.0.2.20"] : list
+            return true
         }
     }
     @Test func rollbackRespectsExternalDNS() throws {
@@ -217,7 +219,11 @@ extension SecondReviewTests {
             if failsAfterWrite, servers == ["127.0.0.1"] { throw TakeoverError("read") }
             return servers
         }
-        func write(_ service: String, _ list: [String]) throws { if !(ignoresLocal && list == ["127.0.0.1"]) { servers = list } }
+        func write(_ service: String, _ list: [String], expecting: [String]) throws -> Bool {
+            guard servers == expecting else { return false }
+            if !(ignoresLocal && list == ["127.0.0.1"]) { servers = list }
+            return true
+        }
     }
     @Test func rollbackCleansUpOrKeepsBackup() throws {
         let dir = temporary(), backend = ScriptedDNS()

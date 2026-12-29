@@ -39,7 +39,11 @@ import os
             guard readable else { throw TakeoverError("unreadable") }
             return dns[id]
         }
-        func write(_ id: String, _ servers: [String]) throws { dns[id] = servers }
+        func write(_ id: String, _ servers: [String], expecting: [String]) throws -> Bool {
+            guard dns[id] == expecting else { return false }
+            dns[id] = servers
+            return true
+        }
     }
     private func takeover(_ body: (Takeover, Services) throws -> Void) throws {
         let dir = temporary(), system = Services()

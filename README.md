@@ -62,6 +62,9 @@ If `swift test` can't find the Testing module, point it at Xcode: `export DEVELO
 | `Sources/Localization` | `tr("中文", "English")`; every string has both languages |
 
 - Clients are given a TTL of at most 60 seconds. macOS has its own cache, and a long TTL there would delay the effect of clearing, refreshing or pausing. DNSBar itself keeps entries for the configured time.
+- If a network change interrupts a query routed to an internal DNS server, DNSBar retries only on another matching internal route. Without one, it returns `SERVFAIL`. New requests follow the current network's rules.
+- Shortening the failure cache lifetime also caps existing and restored `SERVFAIL` entries, measured from when they were first stored.
+- DNSBar keeps the original DNS settings in `/Library/Application Support/DNSBar/dns-backup.json` until restoration succeeds or another program changes the addresses. For older backups without a service ID, automatic recovery requires a unique service name across network locations and DNS still set to `127.0.0.1`. Otherwise DNSBar keeps the backup for manual verification.
 - Queries with ECS, the CD flag or no recursion are forwarded without caching.
 - The host name of a DoH server is looked up through the network's DNS, or through a plain DNS server that you set. That lookup is not encrypted.
 

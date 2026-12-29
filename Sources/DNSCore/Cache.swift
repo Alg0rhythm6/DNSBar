@@ -77,6 +77,14 @@ public struct CacheEntry: Sendable {
         return message.authorities.contains { $0.type == RRType.soa } || !message.authorities.contains { $0.type == RRType.ns }
     }
 
+    /// 收紧失败缓存上限时以原写入时间为准，不重新计时或延长旧记录。
+    func limitingFailureTTL(_ seconds: Int, now: Date) -> CacheEntry? {
+        guard message.rcode == RCode.servFail else { return self }
+        let deadline = min(expiresAt, storedAt.addingTimeInterval(Double(seconds)))
+        guard seconds > 0, deadline > now else { return nil }
+        return CacheEntry(message: message, storedAt: storedAt, expiresAt: deadline, isExact: isExact)
+    }
+
     func isFresh(_ now: Date = Date()) -> Bool { expiresAt > now }
     func isStaleUsable(maxAge: Double, _ now: Date = Date()) -> Bool {
         isPositive && !isExact && !message.dnssecOK && !RRType.dnssec.contains(message.questions.first?.type ?? 0)

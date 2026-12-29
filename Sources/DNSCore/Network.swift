@@ -11,8 +11,8 @@ public enum NetworkReader {
         return services.first { SCNetworkServiceGetName($0) as String? == name }
     }
 
-    /// `originalServers` 是接管前的手动 DNS；接管期间系统里只能看到 127.0.0.1。
-    public static func read(service name: String, originalServers: [String]?) -> NetworkContext {
+    /// `originalServers` 按服务编号提供接管前的手动 DNS；接管期间系统里只能看到 127.0.0.1。
+    public static func read(service name: String, originalServers: (String) -> [String]?) -> NetworkContext {
         var context = NetworkContext()
         guard let store = SCDynamicStoreCreate(nil, "DNSBar" as CFString, nil, nil),
               let preferences = SCPreferencesCreate(nil, "DNSBar" as CFString, nil),
@@ -31,7 +31,7 @@ public enum NetworkReader {
         }
         let dhcpServers = addresses(option(6))
         context.dnsServers = servers(
-            manual: manual["ServerAddresses"] as? [String] ?? [], original: originalServers,
+            manual: manual["ServerAddresses"] as? [String] ?? [], original: originalServers(id),
             active: active["ServerAddresses"] as? [String] ?? [], dhcp: dhcpServers)
 
         var domains = (manual["SearchDomains"] as? [String] ?? []) + (active["SearchDomains"] as? [String] ?? [])

@@ -663,7 +663,11 @@ final class FakeDNS: DNSBackend {
     var servers: [String], ignoresNextWrite = false
     init(_ servers: [String]) { self.servers = servers }
     func read(_ service: String) throws -> [String]? { servers }
-    func write(_ service: String, _ value: [String]) throws { if ignoresNextWrite { ignoresNextWrite = false } else { servers = value } }
+    func write(_ service: String, _ value: [String], expecting: [String]) throws -> Bool {
+        guard servers == expecting else { return false }
+        if ignoresNextWrite { ignoresNextWrite = false } else { servers = value }
+        return true
+    }
 }
 
 @Suite struct TakeoverTests {

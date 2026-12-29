@@ -1,3 +1,5 @@
+import Foundation
+
 /// 固定容量的缓存，用 CLOCK 算法淘汰。
 ///
 /// 记录排成一圈，命中时只打一个标记。需要空位时指针沿圈前进：带标记的清掉标记、放过一次，
@@ -64,6 +66,17 @@ struct ClockCache {
         guard let position = index.removeValue(forKey: key) else { return }
         slots[position] = nil
         free.append(position)
+    }
+
+    mutating func limitFailureTTL(_ seconds: Int, now: Date, in range: Range<Int>) {
+        for position in range {
+            guard let slot = slots[position], slot.entry.message.rcode == RCode.servFail else { continue }
+            if let entry = slot.entry.limitingFailureTTL(seconds, now: now) {
+                slots[position]?.entry = entry
+            } else {
+                remove(slot.key)
+            }
+        }
     }
 
     mutating func removeAll(in range: Range<Int>, where shouldRemove: (CacheEntry) -> Bool) {

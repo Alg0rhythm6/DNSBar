@@ -229,7 +229,7 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
     private func readNetwork(service: String? = nil) -> NetworkContext {
         let service = service ?? config.networkService
         let backup = (try? Data(contentsOf: HelperInfo.backupURL)).flatMap { try? JSONDecoder().decode(DNSBackup.self, from: $0) }
-        return NetworkReader.read(service: service, originalServers: backup?.service == service ? backup?.servers : nil)
+        return NetworkReader.read(service: service) { backup?.servers(for: $0) }
     }
 
     private func refreshNetwork() async {

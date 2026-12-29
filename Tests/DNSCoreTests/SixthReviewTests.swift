@@ -98,15 +98,17 @@ extension SixthReviewTests {
         // 用户切换到另一个位置。
         SCPreferencesSetValue(draft, "CurrentSet" as CFString, "/Sets/B" as CFString)
         #expect(try system.serviceID(of: "Wi-Fi") == "B")
+        #expect(try system.legacyServiceID(of: "Wi-Fi") == nil)
         try takeover.restore()
         #expect(try system.read("A") == ["192.0.2.1"] && system.read("B") == other && !takeover.isPending)
         // 搜索域等其他设置不变；改回自动配置时只去掉服务器地址。
-        try system.write("A", [])
+        #expect(try !system.write("A", [], expecting: ["127.0.0.1"]))
+        #expect(try system.write("A", [], expecting: ["192.0.2.1"]))
         #expect(try system.read("A") == [])
         let services = try #require(SCPreferencesGetValue(draft, "NetworkServices" as CFString) as? [String: [String: Any]])
         #expect((services["A"]?["DNS"] as? [String: Any])?["SearchDomains"] as? [String] == ["corp.example"])
         #expect(try system.read("missing") == nil)
-        #expect(throws: TakeoverError.self) { try system.write("missing", []) }
+        #expect(throws: TakeoverError.self) { _ = try system.write("missing", [], expecting: []) }
     }
 
     /// 交给系统的 TTL 很短，DNSBar 自己仍按设置保存。
