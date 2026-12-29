@@ -1,0 +1,78 @@
+<h1 align="center">DNSBar</h1>
+<p align="center">A DNS cache and split-DNS resolver that lives in the macOS menu bar.</p>
+<p align="center">
+  <a href="https://github.com/Alg0rhythm6/DNSBar/actions/workflows/ci.yml"><img src="https://github.com/Alg0rhythm6/DNSBar/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
+</p>
+<p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
+
+DNSBar answers DNS queries on `127.0.0.1:53`, keeps the results in a local cache, and can manage the system DNS setting for you. It is written in Swift and has no third-party dependencies.
+
+## Features
+
+- **Fast upstreams**: queries all configured servers at once over DoH, UDP or TCP and uses the first valid answer.
+- **Persistent cache**: up to 1,000,000 entries, a configurable minimum TTL, optional use of expired entries while refreshing, and snapshots that survive restarts.
+- **Split DNS**: per-Wi-Fi profiles send internal domains to the network's own DNS. They are never sent to public servers.
+- **Background refresh**: refreshes the domains you use often before they expire.
+- **Wi-Fi login pages**: `captive.apple.com` always goes to the current network's DNS. "Pause 5 min" sends every query there when a login page doesn't open.
+- **Safe takeover**: the original DNS setting is saved before it is changed, and restored when you quit, turn it off, or the app crashes.
+- English and Simplified Chinese interface.
+
+## Requirements
+
+- macOS 27 or later
+- Xcode 27 to build
+- An Apple Development or Developer ID certificate. The privileged helper only accepts an app signed by the same team.
+
+There are no prebuilt downloads yet.
+
+## Build and install
+
+```sh
+git clone https://github.com/Alg0rhythm6/DNSBar.git
+cd DNSBar
+./build.sh
+ditto build/DNSBar.app /Applications/DNSBar.app
+open /Applications/DNSBar.app
+```
+
+`build.sh` uses the first suitable certificate it finds. Set `SIGN_IDENTITY` to choose another one. With `SIGN_IDENTITY=-` the app builds without a certificate, but it can't manage the system DNS.
+
+The first time you turn on system DNS management, macOS asks you to allow the background helper in System Settings.
+
+## Test
+
+```sh
+swift test
+swift test --sanitize=thread
+dig @127.0.0.1 example.com            # while DNSBar manages the system DNS
+dig @127.0.0.1 -p 1053 example.com    # with "local test port" turned on in Settings
+```
+
+If `swift test` can't find the Testing module, point it at Xcode: `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
+
+## How it works
+
+| Path | Purpose |
+|---|---|
+| `Sources/DNSCore` | DNS messages, cache, upstream racing, routing, UDP/TCP server |
+| `Sources/DNSBar` | Menu bar and Settings; runs as the current user, not sandboxed |
+| `Sources/DNSBarHelper` | Root helper; only opens port 53 and changes or restores the system DNS |
+| `Sources/HelperShared` | Code shared by the app and the helper, including backup and restore |
+| `Sources/Localization` | `tr("中文", "English")`; every string has both languages |
+
+- Clients are given a TTL of at most 60 seconds. macOS has its own cache, and a long TTL there would delay the effect of clearing, refreshing or pausing. DNSBar itself keeps entries for the configured time.
+- Queries with ECS, the CD flag or no recursion are forwarded without caching.
+- The host name of a DoH server is looked up through the network's DNS, or through a plain DNS server that you set. That lookup is not encrypted.
+
+## Privacy
+
+DNSBar has no telemetry. Your settings, cache and list of frequently used domains stay in `~/Library/Application Support/DNSBar`, and the cache and history files are readable only by you. Queries go to the upstream servers you configure (Cloudflare and Google by default) or to your network's DNS. Location access is optional and only used to read the Wi-Fi name.
+
+## Contributing
+
+Issues and pull requests are welcome. Please add a test for each bug fix, and provide both languages for new interface text. Code comments are in Chinese. For security problems, see [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE)

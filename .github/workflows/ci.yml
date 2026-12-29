@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    # DNSBar needs macOS 27; this image runs it, macos-latest is still macOS 26.
+    runs-on: xcode-27
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: standard
+            flags: ""
+          - name: thread sanitizer
+            flags: "--sanitize=thread"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: swift --version
+      - name: Build
+        run: swift build --build-tests ${{ matrix.flags }}
+      - name: Test
+        run: swift test --skip-build ${{ matrix.flags }}
+
+  app:
+    name: Build app
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Ad-hoc signature: checks that the bundle builds. The privileged helper needs a real certificate.
+      - run: SIGN_IDENTITY=- ./build.sh

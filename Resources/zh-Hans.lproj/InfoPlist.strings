@@ -1,0 +1,2 @@
+NSLocationUsageDescription = "用于读取当前 Wi-Fi 名称，以选择对应的 DNS 分流配置。不会记录或发送位置。";
+NSLocationWhenInUseUsageDescription = "用于读取当前 Wi-Fi 名称，以选择对应的 DNS 分流配置。不会记录或发送位置。";

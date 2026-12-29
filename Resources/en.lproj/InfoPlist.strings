@@ -1,0 +1,2 @@
+NSLocationUsageDescription = "Used to read the current Wi-Fi name and choose the matching DNS routing profile. Your location is never recorded or sent.";
+NSLocationWhenInUseUsageDescription = "Used to read the current Wi-Fi name and choose the matching DNS routing profile. Your location is never recorded or sent.";
