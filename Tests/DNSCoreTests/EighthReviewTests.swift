@@ -18,7 +18,7 @@ import Testing
             }
             guard persisted == expecting else { return false }
             persisted = servers
-            if failApply { throw TakeoverError("simulated apply failure") }
+            if failApply { throw TakeoverError("simulated apply failure", commitState: .committed) }
             applied = persisted
             return true
         }

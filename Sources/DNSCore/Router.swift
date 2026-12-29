@@ -23,6 +23,8 @@ public struct Router: Sendable {
     let publicPool: UpstreamPool
     let networkPool: UpstreamPool?
     let routes: [Route]
+    /// 未识别网络上的兜底规则只处理新请求，不能承接之前网络的内部查询。
+    let hasMatchedProfile: Bool
     /// 所有配置里的内部域名，包括当前没有生效的。
     let internalSuffixes: [DNSName]
     let bootstrap: [DNSName: UpstreamPool]
@@ -32,6 +34,7 @@ public struct Router: Sendable {
     public let identity: String
 
     public init(pool: UpstreamPool) {
+        hasMatchedProfile = false
         publicPool = pool; networkPool = nil; routes = []; internalSuffixes = []; bootstrap = [:]; group = "default"; identity = pool.identity
     }
 
@@ -55,6 +58,7 @@ public struct Router: Sendable {
 
         let profile = config.selectedProfile(ssid: network.ssid, searchDomains: network.searchDomains)
         // 无法确认网络时，已配置的内部域名仍只交给当前网络，不泄漏给公共上游。
+        hasMatchedProfile = profile != nil
         let uncertain = profile == nil && network.ssid == nil
         var routes: [Route] = []
         for item in profile.map({ [$0] }) ?? (uncertain ? config.profiles : []) {
@@ -79,7 +83,8 @@ public struct Router: Sendable {
     }
     /// 不能因为换了网络，就在用户没有访问时把内部域名发给公共上游。
     func mayPrefetch(_ name: DNSName, wasInternal: Bool?) -> Bool {
-        if isInternal(name) { return true }
+        // 未知网络的兜底 DNS 只能响应客户端新请求，不能根据历史主动发送内部名称。
+        if isInternal(name) { return hasMatchedProfile }
         // 不知道来源的旧记录，只要属于任何一个配置的内部域名就不自动查询。
         let name = name.lowercased
         return !(wasInternal ?? internalSuffixes.contains { name.isWithin($0) })

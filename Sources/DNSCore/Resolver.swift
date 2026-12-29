@@ -14,13 +14,8 @@ public actor Resolver {
     private var lastPermit = 0
     /// 每次切换缓存组或清空后递增。
     private var epoch = 0
-    /// 从磁盘恢复期间被清除的域名，不能再被快照带回来。
-    private var clearedWhileLoading: Set<DNSName> = []
-    /// 正在为哪一次切换（epoch）读取快照，以及期间更新或失效过的记录；快照里的旧内容不能再盖回来。
-    private var loadingEpoch: Int?
-    private var changedWhileLoading: Set<CacheKey> = []
-    /// 期间确认不存在的域名，快照里它的任何类型都不再恢复。
-    private var goneWhileLoading: Set<DNSName> = []
+    /// 只有切组加载期间需要记录增量。再次切组时把它和旧组内容一起交给磁盘。
+    private var loading: SnapshotChanges?
     /// 缓存过的记录类型，用来找出同一域名的其他记录，不必遍历整个缓存。
     private var cachedTypes: Set<UInt16>
     /// 上游每变一次就递增；正在等待旧上游的查询随之取消。
@@ -36,7 +31,7 @@ public actor Resolver {
     private var backoff: [CacheKey: Date] = [:]
     private let stats = SharedStats()
     private var history: UsageHistory
-    /// 历史有未保存的变化；切换缓存组后，读完旧历史之前不能保存，以免覆盖。
+    /// 切换组后，在读完历史之前仅保存增量，避免覆盖尚未载入的记录。
     private var historyDirty = false, historyLoaded = true
     /// 等待删除所有网络的历史文件。
     private var historyPurge = false
@@ -108,13 +103,14 @@ public actor Resolver {
     }
 
     /// 等待期间换了网络，就改用新的上游重新查询；retry 是已经重来的次数。
-    private func resolve(_ query: Message, retry: Int = 0, requiresInternal: Bool = false) async -> Message {
+    private func resolve(_ query: Message, retry: Int = 0, previousMode: Int? = nil, requiresInternal: Bool = false) async -> Message {
         // 整个查询只在这里判断一次是否暂停：用哪个上游和能不能写缓存必须一致，
         // 否则恢复的瞬间，热点 DNS 的回答可能被当成正常结果长期保存。
         let mode = cache.mode, name = query.questions[0].name
         // 自动重试不能把原本交给内部 DNS 的名称送往公共上游或新热点。
-        let internalRoute = !mode.paused && router.isInternal(name) && !Router.isCaptivePortal(name)
-        if requiresInternal && !internalRoute { return query.errorResponse(RCode.servFail) }
+        let internalRoute = router.isInternal(name) && !Router.isCaptivePortal(name)
+        if let previousMode, previousMode != mode.version { return query.errorResponse(RCode.servFail) }
+        if requiresInternal && (mode.paused || !internalRoute || !router.hasMatchedProfile) { return query.errorResponse(RCode.servFail) }
         let bypass = mode.paused || Self.bypassesCache(query)
         let pool: UpstreamPool
         do {
@@ -139,7 +135,7 @@ public actor Resolver {
                 reply.questions = query.questions
                 return reply
             } catch where error is Rerouted && retry < 3 {
-                return await resolve(query, retry: retry + 1, requiresInternal: internalRoute)
+                return await resolve(query, retry: retry + 1, previousMode: mode.version, requiresInternal: internalRoute)
             } catch { return query.errorResponse(RCode.servFail) }
         }
         // 排队期间，另一个相同的查询可能刚把结果写进来。
@@ -163,7 +159,7 @@ public actor Resolver {
         }
         do { return try await task.value.response(to: query) }
         catch where error is Rerouted && retry < 3 {
-            return await resolve(query, retry: retry + 1, requiresInternal: internalRoute)
+            return await resolve(query, retry: retry + 1, previousMode: mode.version, requiresInternal: internalRoute)
         } catch {
             log.error("上游失败：\(error.localizedDescription, privacy: .private)")
             return query.errorResponse(RCode.servFail)
@@ -259,18 +255,19 @@ public actor Resolver {
         let entry = CacheEntry(reply, minimumTTL: UInt32(config.minimumTTL), errorTTL: UInt32(config.servfailTTL), isExact: isUpstreamHost(query.questions[0].name))
         let key = CacheKey(query), failed = entry.message.rcode == RCode.servFail
         guard permits[permit] != nil else { return Fetched(entry: entry, outcome: .discarded) }
-        if entry.message.rcode == RCode.nxDomain, entry.message.answers.isEmpty { removeSiblings(of: key, before: sent) }
+        let gone = entry.deniesName
+        if gone { removeSiblings(of: key, before: sent) }
         // 等待期间另一个查询已经成功，不能用失败盖掉它。
         if failed, let good = cache.update({ $0.peek(key) }), good.isFresh(), good.message.rcode != RCode.servFail { return Fetched(entry: good, outcome: .kept) }
         if !entry.isFresh(), entry.isConclusive {
             remove(key)
-            revokeOlder(than: permit, key)
+            revokeOlder(than: permit, key, allTypes: gone)
             return Fetched(entry: entry, outcome: .removed)
         }
         guard entry.isFresh(), cacheErrors || !failed else { return Fetched(entry: entry, outcome: .notStored) }
         // 只有真实查询才算使用；后台刷新不能让域名一直保持常用。
         insert(entry, for: key, touched: cacheErrors)
-        if !failed { revokeOlder(than: permit, key) }
+        if !failed { revokeOlder(than: permit, key, allTypes: gone) }
         return Fetched(entry: entry, outcome: .stored)
     }
     /// DoH 上游自己的域名由当前网络的 DNS 解析。登录公共 Wi-Fi 之前可能得到假地址，
@@ -278,22 +275,30 @@ public actor Resolver {
     private func isUpstreamHost(_ name: DNSName) -> Bool { router.bootstrap[name.lowercased] != nil }
     /// 域名不存在时，同名的其他类型也不该再用旧结果，删除后下次重新询问。
     /// 不直接替它们回答“不存在”：有些服务器只对 AAAA 误报，而 A 记录是有的。
-    private func removeSiblings(of key: CacheKey, before sent: Date) {
-        if loadingEpoch == epoch { goneWhileLoading.insert(key.name) }
+    @discardableResult private func removeSiblings(of key: CacheKey, before sent: Date) -> Int {
+        var removed = 0
+        loading?.gone.insert(.init(key))
         for type in cachedTypes {
             for dnssecOK in [false, true] {
                 let sibling = CacheKey(name: key.name, type: type, klass: key.klass, dnssecOK: dnssecOK)
                 if sibling == key { continue }
                 // 查询发出之后才得到的结果更新，保留。
-                if let entry = cache.update({ $0.peek(sibling) }), entry.isPositive, entry.storedAt < sent { remove(sibling) }
+                if let entry = cache.update({ $0.peek(sibling) }), entry.isPositive, entry.storedAt < sent { remove(sibling); removed += 1 }
             }
         }
+        return removed
     }
     /// 新结果写入后，更早发出的同一查询不能再写入，之后的提问者也不再等它。
-    private func revokeOlder(than permit: Int, _ key: CacheKey) {
-        let older = permits.compactMap { $0.key < permit && $0.value.key == key ? $0.key : nil }
-        for id in older { permits[id] = nil }
-        if let flight = flights[key], flight.permit < permit { flights[key] = nil }
+    private func revokeOlder(than permit: Int, _ key: CacheKey, allTypes: Bool = false, excluding: Set<Int> = []) {
+        let older = permits.compactMap { id, request -> Int? in
+            guard id < permit, !excluding.contains(id), let other = request.key else { return nil }
+            if allTypes { return other.name == key.name && other.klass == key.klass ? id : nil }
+            return other == key ? id : nil
+        }
+        for id in older {
+            guard let other = permits.removeValue(forKey: id)?.key else { continue }
+            if flights[other]?.permit == id { flights[other] = nil }
+        }
     }
 
     private func refreshInBackground(_ key: CacheKey, _ query: Message) {
@@ -405,6 +410,7 @@ public actor Resolver {
     }
     private func revokeAll() {
         epoch += 1
+        loading = nil
         permits = [:]; flights = [:]; backoff = [:]; prefetchAfter = [:]
     }
 
@@ -416,7 +422,7 @@ public actor Resolver {
         revision += 1
     }
 
-    private func noteChange(_ key: CacheKey) { if loadingEpoch == epoch { changedWhileLoading.insert(key) } }
+    private func noteChange(_ key: CacheKey) { loading?.changed.insert(key) }
 
     private func remove(_ key: CacheKey) {
         noteChange(key)
@@ -436,18 +442,15 @@ public actor Resolver {
     private static func restore(_ store: SnapshotStore, _ router: Router, _ config: Config) -> ClockCache {
         var cache = ClockCache(capacity: config.cacheCapacity)
         do {
-            for entry in try store.load(group: router.group, identity: identity(router, config)).lazy.compactMap({ restorable($0, router, config) }).prefix(config.cacheCapacity) {
-                cache.insert(entry, for: CacheKey(entry.message)) { _ in false }
+            let policy = SnapshotPolicy(router, config), now = Date()
+            for saved in try store.load(group: router.group, identity: identity(router, config)) {
+                guard let entry = policy.restore(saved, now: now) else { continue }
+                let key = CacheKey(entry.message)
+                if cache.peek(key) == nil { cache.insert(entry, for: key) { _ in false } }
+                if cache.count == cache.capacity { break }
             }
         } catch { log.error("读取缓存快照失败，从空缓存开始：\(error.localizedDescription)") }
         return cache
-    }
-
-    /// 关闭失败缓存后，之前保存的失败结果也不再使用；登录检测域名和 DoH 上游自己的域名
-    /// 不从快照恢复，因为可能是登录公共 Wi-Fi 之前得到的假地址，旧版本还延长了它的有效期。
-    private static func restorable(_ entry: CacheEntry, _ router: Router, _ config: Config) -> CacheEntry? {
-        if let name = entry.message.questions.first?.name, Router.isCaptivePortal(name) || router.bootstrap[name.lowercased] != nil { return nil }
-        return entry.limitingFailureTTL(config.servfailTTL, now: Date())
     }
 
     private static func identity(_ router: Router, _ config: Config) -> String { "ttl=\(config.minimumTTL)\n\(router.identity)" }
@@ -455,11 +458,19 @@ public actor Resolver {
     /// 编码和写盘在另一个 actor 中进行，不耽误回答查询。
     public func save() async throws {
         recordUses()
+        let started = epoch
         try await saveHistory()
-        guard revision != savedRevision else { return }
-        let current = revision, started = epoch
-        try await write()
+        // 切组已经把旧组交给 leave；不能把新组尚未加载完的内容当成旧组保存。
+        guard started == epoch, revision != savedRevision else { return }
+        let current = revision
+        saveOrder += 1
+        try await disk.save(group: router.group, snapshot: snapshot(), order: saveOrder)
         if started == epoch { savedRevision = max(savedRevision, current) }
+    }
+
+    private func historySnapshot() -> SnapshotDisk.HistorySnapshot {
+        let partial = !historyLoaded && config.prefetch
+        return .init(history: history, clearedWhileLoading: partial ? loading?.cleared ?? [] : nil)
     }
 
     private func saveHistory() async throws {
@@ -471,18 +482,17 @@ public actor Resolver {
                 throw error
             }
         }
-        guard historyDirty, historyLoaded else { return }
+        guard historyDirty else { return }
         historyDirty = false
         saveOrder += 1
-        do { try await disk.saveHistory(group: router.group, history, order: saveOrder) } catch {
+        do { try await disk.saveHistory(group: router.group, historySnapshot(), order: saveOrder) } catch {
             historyDirty = true
             throw error
         }
     }
 
-    private func write() async throws {
-        saveOrder += 1
-        try await disk.save(group: router.group, identity: Self.identity(router, config), entries: cache.entries(), order: saveOrder)
+    private func snapshot() -> SnapshotDisk.Snapshot {
+        .init(identity: Self.identity(router, config), entries: cache.entries(), changes: loading, policy: SnapshotPolicy(router, config))
     }
 
     /// 应用新配置或新网络；缓存归属变化时保存旧组并恢复新组。
@@ -512,8 +522,9 @@ public actor Resolver {
             do { try await saveHistory() } catch { log.error("保存使用历史失败：\(error.localizedDescription)") }
             return
         }
-        let old = (group: router.group, identity: Self.identity(router, config), entries: cache.entries(), dirty: revision != savedRevision)
-        let oldHistory = historyDirty && historyLoaded ? history : nil
+        let oldGroup = router.group
+        let oldSnapshot = revision != savedRevision ? snapshot() : nil
+        let oldHistory = historyDirty ? historySnapshot() : nil
         let changesGroup = router.group != newRouter.group
         // 先切换再等待磁盘，期间的查询已经属于新网络。
         revokeAll()
@@ -522,36 +533,37 @@ public actor Resolver {
         let order = saveOrder
         config = newConfig
         router = newRouter
-        cache.replace(ClockCache(capacity: newConfig.cacheCapacity), newConfig); clearedWhileLoading = []
-        loadingEpoch = epoch; changedWhileLoading = []; goneWhileLoading = []
+        cache.replace(ClockCache(capacity: newConfig.cacheCapacity), newConfig)
+        loading = SnapshotChanges()
         revision = 0; savedRevision = 0
         historyDirty = false
         if changesGroup { history = UsageHistory(); historyLoaded = false }
         // 先写完旧组：即使马上又切换网络，它的内容也不会漏存。
-        if old.dirty || oldHistory != nil {
-            await disk.leave(group: old.group, snapshot: old.dirty ? (old.identity, old.entries) : nil, history: oldHistory, order: order)
+        if oldSnapshot != nil || oldHistory != nil {
+            await disk.leave(group: oldGroup, snapshot: oldSnapshot, history: oldHistory, order: order)
         }
         if historyPurge { do { try await saveHistory() } catch { log.error("删除使用历史失败：\(error.localizedDescription)") } }
         guard started == epoch else { return }
-        defer { if started == epoch { loadingEpoch = nil; changedWhileLoading = []; goneWhileLoading = [] } }
+        defer { if started == epoch { loading = nil } }
         if !historyLoaded {
             let version = historyVersion
             let loaded = (try? await disk.loadHistory(group: newRouter.group)) ?? UsageHistory()
             guard started == epoch else { return }
             // 读取期间可能刚关闭这项功能，以当前设置为准。
             if config.prefetch, version == historyVersion {
-                for (key, item) in loaded.items where !clearedWhileLoading.contains(key.name) { history.restore(key, item) }
+                for (key, item) in loaded.items where loading?.cleared.contains(key.name) != true { history.restore(key, item) }
             }
             historyLoaded = true
         }
         do {
             let loaded = try await disk.load(group: newRouter.group, identity: identity)
             guard started == epoch else { return }
+            let policy = SnapshotPolicy(router, config), now = Date()
             for saved in loaded {
-                guard let entry = Self.restorable(saved, router, config) else { continue }
+                guard let entry = policy.restore(saved, now: now) else { continue }
                 let key = CacheKey(entry.message)
                 // 不为旧快照挤掉切换后新查到的结果。
-                if clearedWhileLoading.contains(key.name) || changedWhileLoading.contains(key) || goneWhileLoading.contains(key.name) { continue }
+                if loading?.excludes(key) == true { continue }
                 let hasRoom = cache.update { cache in
                     guard cache.count < cache.capacity else { return false }
                     if cache.peek(key) == nil { cache.insert(entry, for: key) { _ in false } }
@@ -608,7 +620,7 @@ public actor Resolver {
         let name = try DNSName(domain).lowercased
         let keys = cached(name).map(\.key)
         revoke(name)
-        clearedWhileLoading.insert(name)
+        loading?.cleared.insert(name)
         cache.update { cache in keys.forEach { cache.remove($0) } }
         for key in keys { backoff[key] = nil }
         history.remove(name)
@@ -646,7 +658,7 @@ public actor Resolver {
             return query
         }
         if queries.isEmpty { queries = [RRType.a, RRType.aaaa].map { Message.query(name, type: $0) } }
-        var updates: [(permit: Int, key: CacheKey, entry: CacheEntry)] = []
+        var updates: [(permit: Int, sent: Date, key: CacheKey, entry: CacheEntry)] = []
         func checkPermit() throws {
             try Task.checkCancellation()
             guard cache.mode.version == mode.version else { throw DNSError(tr("期间 DNSBar 已暂停或恢复，未写入结果", "DNSBar was paused or resumed meanwhile; the result was not stored")) }
@@ -657,6 +669,7 @@ public actor Resolver {
             try checkPermit()
             let key = CacheKey(query), permit = grant(name, key)
             granted.append(permit)
+            let sent = Date()
             var reply = try await send(Self.upstreamQuery(query), to: target)
             try checkPermit()
             guard reply.rcode == RCode.noError || reply.rcode == RCode.nxDomain else {
@@ -664,13 +677,20 @@ public actor Resolver {
             }
             reply.edns = EDNS(dnssecOK: query.dnssecOK)
             let entry = CacheEntry(reply, minimumTTL: UInt32(config.minimumTTL), isExact: isUpstreamHost(name))
-            if entry.isFresh() || entry.isConclusive { updates.append((permit, key, entry)) }
+            if entry.isFresh() || entry.isConclusive { updates.append((permit, sent, key, entry)) }
         }
         guard !updates.isEmpty else { throw DNSError(tr("上游响应不可缓存，未修改缓存", "The upstream response can't be cached; the cache was not modified")) }
         // 许可已撤销的，说明期间有更晚发出的查询写入了更新的结果，保留那一份。
         // 等待其他类型时可能已经过期，写入前重新检查，只统计真正写入的。
         var written = 0, removed = 0, superseded = 0
-        for (permit, key, entry) in updates {
+        // 按否定查询各自的发出时间和许可清理并发请求。先清理再整批写入，
+        // 避免同批 AAAA 误报导致有效的 A 回答被撤销。
+        let sameBatch = Set(granted)
+        for update in updates where update.entry.deniesName && permits[update.permit] != nil {
+            removed += removeSiblings(of: update.key, before: update.sent)
+            revokeOlder(than: update.permit, update.key, allTypes: true, excluding: sameBatch)
+        }
+        for (permit, _, key, entry) in updates {
             guard permits[permit] != nil else { superseded += 1; continue }
             if entry.isFresh() {
                 insert(entry, for: key)

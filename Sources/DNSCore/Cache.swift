@@ -68,6 +68,9 @@ public struct CacheEntry: Sendable {
         return false
     }
 
+    /// 带别名的 NXDOMAIN 可能只否定别名目标。
+    var deniesName: Bool { message.rcode == RCode.nxDomain && message.answers.isEmpty && !message.truncated }
+
     /// 上游明确回答了“有”或“没有”，即使这个回答本身不能缓存，旧记录也不该再用。
     /// 不看权威标志：公共 DNS 转来的回答通常没有。报错、被截断或只是指向其他服务器的回答不算。
     var isConclusive: Bool {
@@ -123,6 +126,41 @@ public struct CacheEntry: Sendable {
     }
 }
 
+/// 启动、切组和磁盘增量合并都在计入容量前检查同一套恢复规则。
+struct SnapshotPolicy: Sendable {
+    let capacity: Int
+    let failureTTL: Int
+    let bootstrap: Set<DNSName>
+
+    init(_ router: Router, _ config: Config) {
+        capacity = config.cacheCapacity
+        failureTTL = config.servfailTTL
+        bootstrap = Set(router.bootstrap.keys)
+    }
+
+    func restore(_ entry: CacheEntry, now: Date) -> CacheEntry? {
+        guard entry.isFresh(now), let name = entry.message.questions.first?.name,
+              !Router.isCaptivePortal(name), !bootstrap.contains(name.lowercased) else { return nil }
+        return entry.limitingFailureTTL(failureTTL, now: now)
+    }
+}
+
+/// 目标组尚未加载完时，内存仅包含新查询。合并到内存和写回磁盘共用失效规则。
+struct SnapshotChanges: Sendable {
+    struct Owner: Hashable, Sendable {
+        let name: DNSName
+        let klass: UInt16
+        init(_ key: CacheKey) { name = key.name; klass = key.klass }
+    }
+    var cleared: Set<DNSName> = []
+    var changed: Set<CacheKey> = []
+    var gone: Set<Owner> = []
+
+    func excludes(_ key: CacheKey) -> Bool {
+        cleared.contains(key.name) || changed.contains(key) || gone.contains(Owner(key))
+    }
+}
+
 /// 在后台依次读写快照；排在后面的旧快照不会覆盖新的。
 actor SnapshotDisk {
     private let store: SnapshotStore
@@ -130,20 +168,54 @@ actor SnapshotDisk {
     private var historyRemoved = 0
     init(_ store: SnapshotStore) { self.store = store }
 
-    func save(group: String, identity: String, entries: [CacheEntry], order: Int) throws {
+    struct Snapshot: Sendable {
+        let identity: String
+        let entries: [CacheEntry]
+        let changes: SnapshotChanges?
+        let policy: SnapshotPolicy
+    }
+
+    func save(group: String, snapshot: Snapshot, order: Int) throws {
         guard order > written[group] ?? 0 else { return }
-        try store.save(group: group, identity: identity, entries: entries)
+        var entries = snapshot.entries
+        // 读、合并、写之间不挂起。只有加载期间的保存或连续切组才需要补读。
+        if let changes = snapshot.changes {
+            let now = Date()
+            entries.removeAll { !$0.isFresh(now) }
+            if entries.count < snapshot.policy.capacity {
+                var seen = Set(entries.map { CacheKey($0.message) })
+                for old in try store.load(group: group, identity: snapshot.identity) {
+                    guard let valid = snapshot.policy.restore(old, now: now) else { continue }
+                    let key = CacheKey(valid.message)
+                    guard !changes.excludes(key), seen.insert(key).inserted else { continue }
+                    entries.append(valid)
+                    if entries.count == snapshot.policy.capacity { break }
+                }
+            }
+        }
+        try store.save(group: group, identity: snapshot.identity, entries: entries)
         written[group] = order
     }
-    func saveHistory(group: String, _ history: UsageHistory, order: Int) throws {
+    struct HistorySnapshot: Sendable {
+        let history: UsageHistory
+        /// nil 表示已加载完整历史，否则只合并未被清除的旧记录。
+        let clearedWhileLoading: Set<DNSName>?
+    }
+
+    func saveHistory(group: String, _ snapshot: HistorySnapshot, order: Int) throws {
         guard order > max(historyRemoved, written["history:" + group] ?? 0) else { return }
+        var history = snapshot.history
+        if let cleared = snapshot.clearedWhileLoading {
+            let old = try store.loadHistory(group: group)
+            for (key, item) in old.items where !cleared.contains(key.name) { history.restore(key, item) }
+        }
         try store.saveHistory(group: group, history)
         written["history:" + group] = order
     }
     /// 离开一个缓存组时一次写完，之后再读回这一组不会读到旧内容。
-    func leave(group: String, snapshot: (identity: String, entries: [CacheEntry])?, history: UsageHistory?, order: Int) {
+    func leave(group: String, snapshot: Snapshot?, history: HistorySnapshot?, order: Int) {
         do { if let history { try saveHistory(group: group, history, order: order) } } catch { log.error("保存使用历史失败：\(error.localizedDescription)") }
-        do { if let snapshot { try save(group: group, identity: snapshot.identity, entries: snapshot.entries, order: order) } } catch {
+        do { if let snapshot { try save(group: group, snapshot: snapshot, order: order) } } catch {
             log.error("切换前保存快照失败：\(error.localizedDescription)")
         }
     }
@@ -152,7 +224,10 @@ actor SnapshotDisk {
         historyRemoved = max(historyRemoved, order)
         try store.removeAllHistory()
     }
-    func loadHistory(group: String) throws -> UsageHistory { try store.loadHistory(group: group) }
+    func loadHistory(group: String) async throws -> UsageHistory {
+        await store.beforeHistoryLoad?()
+        return try store.loadHistory(group: group)
+    }
     func load(group: String, identity: String) async throws -> [CacheEntry] {
         await store.beforeLoad?()
         return try store.load(group: group, identity: identity)
@@ -168,6 +243,7 @@ public struct SnapshotStore: Sendable {
     public let directory: URL
     /// 测试用：切换缓存组时，读取快照之前先等它完成。
     var beforeLoad: (@Sendable () async -> Void)?
+    var beforeHistoryLoad: (@Sendable () async -> Void)?
     public init(directory: URL) { self.directory = directory }
 
     func url(_ group: String, prefix: String = "cache") -> URL {

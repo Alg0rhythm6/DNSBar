@@ -49,6 +49,7 @@ public protocol DNSBackend {
     func read(_ id: String) throws -> [String]?
     /// 在同一把锁内比较和写入。值已变化时返回 false，不覆盖其他程序的修改。
     /// 即使目标值已经提交，也要重新应用，以便从上次应用失败中恢复。
+    /// 只有能确定尚未提交时才标记 notCommitted，其他错误按可能已写入处理。
     func write(_ id: String, _ servers: [String], expecting: [String]) throws -> Bool
     /// 旧备份没有编号，只能按名称查找。名称在所有网络位置中不唯一时返回 nil，因为无法确定是哪一个。
     func legacyServiceID(of name: String) throws -> String?
@@ -65,7 +66,7 @@ public struct SystemDNS: DNSBackend {
     public init() { draft = nil }
     init(draft: SCPreferences) { self.draft = draft }
 
-    private static func failure(_ action: String) -> TakeoverError { TakeoverError("\(action)：\(String(cString: SCErrorString(SCError())))") }
+    private static func failure(_ action: String) -> TakeoverError { TakeoverError("\(action)：\(String(cString: SCErrorString(SCError())))", commitState: .notCommitted) }
     private static var unreadable: TakeoverError { failure(tr("无法读取系统网络设置", "Can't read the system network settings")) }
     private static var unwritable: TakeoverError { failure(tr("无法修改系统网络设置", "Can't change the system network settings")) }
 
@@ -116,9 +117,14 @@ public struct SystemDNS: DNSBackend {
         defer { SCPreferencesUnlock(preferences) }
         guard try change(id, servers, expecting: expecting, in: preferences) else { return false }
         if expecting != servers {
-            guard SCPreferencesCommitChanges(preferences) else { throw Self.unwritable }
+            guard SCPreferencesCommitChanges(preferences) else {
+                // 提交返回失败不能证明磁盘仍是旧值，交给接管方回读并恢复。
+                throw TakeoverError(Self.unwritable.message, commitState: .unknown)
+            }
         }
-        guard SCPreferencesApplyChanges(preferences) else { throw Self.unwritable }
+        guard SCPreferencesApplyChanges(preferences) else {
+            throw TakeoverError(Self.unwritable.message, commitState: .committed)
+        }
         return true
     }
     private func change(_ id: String, _ servers: [String], expecting: [String], in preferences: SCPreferences) throws -> Bool {
@@ -137,7 +143,12 @@ public struct SystemDNS: DNSBackend {
 
 public struct TakeoverError: LocalizedError {
     let message: String
-    public init(_ message: String) { self.message = message }
+    public enum CommitState: Sendable { case notCommitted, unknown, committed }
+    let commitState: CommitState
+    public init(_ message: String, commitState: CommitState = .unknown) {
+        self.message = message
+        self.commitState = commitState
+    }
     public var errorDescription: String? { message }
 }
 
@@ -162,7 +173,12 @@ public struct Takeover {
         do {
             written = try backend.write(id, Self.local, expecting: current)
         } catch {
-            try rollback()
+            // 尚未提交时，即使当前地址恰好是本机，也可能属于其他程序。
+            if (error as? TakeoverError)?.commitState == .notCommitted {
+                try FileManager.default.removeItem(at: backup)
+            } else {
+                try rollback()
+            }
             throw error
         }
         guard written else {
