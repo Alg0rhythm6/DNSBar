@@ -24,7 +24,7 @@ DNSBar 在 `127.0.0.1:53` 回答 DNS 查询，把结果缓存在本机，并可�
 - 编译需要 Xcode 27
 - Apple Development 或 Developer ID 证书：管理员辅助程序只接受同一团队签名的 App
 
-目前没有提供编译好的下载。
+[Releases](https://github.com/Alg0rhythm6/DNSBar/releases) 页面的安装包由 GitHub Actions 构建，没有开发者证书签名，**不能接管系统 DNS**。首次打开会被 macOS 拦住，需要在“系统设置 › 隐私与安全性”里选择“仍要打开”。它只适合看看界面和使用本地测试端口，完整功能请从源码构建。
 
 ## 编译和安装
 
