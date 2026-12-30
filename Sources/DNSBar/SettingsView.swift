@@ -111,6 +111,13 @@ struct SettingsView: View {
                 number(tr("失败结果缓存（秒，0 关闭）", "Cache failures for (s, 0 = off)"), $draft.servfailTTL, in: 0...30)
             }
             Section {
+                number(tr("没有地址（秒）", "No address (s)"), $draft.noAddressTTL, step: 60, in: 0...86_400, seconds: true)
+                number(tr("没有 HTTPS、TXT 等记录（秒）", "No HTTPS, TXT or other record (s)"), $draft.noRecordTTL, step: 600, in: 0...86_400, seconds: true)
+                number(tr("域名不存在（秒）", "Domain doesn't exist (s)"), $draft.nxDomainTTL, step: 60, in: 0...86_400, seconds: true)
+            } header: { Text(tr("没有结果时至少保存", "Keep Negative Answers for at Least")) } footer: {
+                note(tr("0 表示按上游给的时间。对方临时出错时，“没有”也会记这么久，所以“没有地址”和“域名不存在”不宜太长，建议不超过 10 分钟；可以在菜单里刷新或清除域名。只缺 IPv4 或只缺 IPv6 时，按最小 TTL 保存，不受这里影响。", "0 follows the upstream. A temporary error on the other side is remembered just as long, so keep “No address” and “Domain doesn't exist” short, ideally up to 10 minutes. You can refresh or clear a domain from the menu. If only IPv4 or only IPv6 is missing, the minimum TTL applies instead."))
+            }
+            Section {
                 Toggle(tr("先返回过期答案，再后台刷新", "Serve expired answers, then refresh in background"), isOn: $draft.optimistic)
                 if draft.optimistic {
                     number(tr("过期后最长保留（秒）", "Keep expired answers for up to (s)"), $draft.optimisticMaxAge, step: 600, in: 1...604_800, seconds: true)

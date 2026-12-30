@@ -12,6 +12,7 @@ public enum RCode {
 public enum RRType {
     public static let a: UInt16 = 1, ns: UInt16 = 2, cname: UInt16 = 5, soa: UInt16 = 6, ptr: UInt16 = 12
     public static let mx: UInt16 = 15, txt: UInt16 = 16, aaaa: UInt16 = 28, srv: UInt16 = 33, opt: UInt16 = 41
+    static let md: UInt16 = 3, mf: UInt16 = 4, mb: UInt16 = 7, mg: UInt16 = 8, mr: UInt16 = 9, minfo: UInt16 = 14
     static let dnssec: Set<UInt16> = [24, 25, 43, 46, 47, 48, 50, 51, 59, 60]
     static let names: [UInt16: String] = [
         1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV",
@@ -179,7 +180,8 @@ struct Writer {
         u16(UInt16(clamping: record.data.count))
         let layout: (prefix: Int, names: Int, suffix: Int)
         switch record.type {
-        case RRType.ns, RRType.cname, RRType.ptr: layout = (0, 1, 0)
+        case RRType.ns, RRType.cname, RRType.ptr, RRType.md, RRType.mf, RRType.mb, RRType.mg, RRType.mr: layout = (0, 1, 0)
+        case RRType.minfo: layout = (0, 2, 0)
         case RRType.mx: layout = (2, 1, 0)
         case RRType.soa: layout = (0, 2, 20)
         default: bytes += record.data; return
@@ -274,6 +276,12 @@ public struct Message: Hashable, Sendable {
     /// 合并 EDNS 高位的完整响应码。
     public var rcode: UInt16 { flags & 0xF | UInt16(edns?.extendedRCode ?? 0) << 4 }
 
+    /// 只有委派信息，没有最终答案或否定证明。
+    var isReferral: Bool {
+        rcode == RCode.noError && authorities.contains { $0.type == RRType.ns }
+            && !authorities.contains { $0.type == RRType.soa } && !CacheEntry.isPositive(self)
+    }
+
     public init(_ bytes: [UInt8]) throws {
         var reader = Reader(bytes: bytes)
         id = try reader.u16()
@@ -318,7 +326,9 @@ public struct Message: Hashable, Sendable {
         guard end <= reader.bytes.count else { throw DNSError(tr("DNS 记录不完整", "Incomplete DNS record")) }
         var data: [UInt8] = []
         switch type {
-        case RRType.ns, RRType.cname, RRType.ptr, 39: data = try reader.name().wire
+        case RRType.ns, RRType.cname, RRType.ptr, RRType.md, RRType.mf, RRType.mb, RRType.mg, RRType.mr, 39:
+            data = try reader.name().wire
+        case RRType.minfo: data = try reader.name().wire + reader.name().wire
         case RRType.mx: data = try reader.take(2) + reader.name().wire
         case RRType.srv: data = try reader.take(6) + reader.name().wire
         case RRType.soa: data = try reader.name().wire + reader.name().wire + reader.take(20)

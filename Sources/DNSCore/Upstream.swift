@@ -234,7 +234,7 @@ public final class UpstreamPool: Sendable {
         identity = unique.map(\.endpoint).sorted().joined(separator: "\n")
     }
 
-    /// 并发查询，采用最先返回的 NOERROR / NXDOMAIN；其他 DNS 错误只在全部失败时使用。
+    /// 递归查询优先采用明确的回答。只有其他上游都失败才返回转介；非递归请求仍原样转发。
     public func query(_ request: Message) async throws -> Message {
         try await withThrowingTaskGroup(of: Result<Message, Error>.self) { group in
             for upstream in upstreams {
@@ -243,9 +243,11 @@ public final class UpstreamPool: Sendable {
                 }
             }
             defer { group.cancelAll() }
-            var dnsError: Message?, failures: [String] = [], offline = true
+            var referral: Message?, dnsError: Message?, failures: [String] = [], offline = true
             while let result = try await group.next() {
                 switch result {
+                case .success(let reply) where request.recursionDesired && reply.isReferral:
+                    referral = referral ?? reply
                 case .success(let reply) where reply.rcode == RCode.noError || reply.rcode == RCode.nxDomain: return reply
                 case .success(let reply):
                     offline = false
@@ -255,6 +257,7 @@ public final class UpstreamPool: Sendable {
                     failures.append(error.localizedDescription)
                 }
             }
+            if let referral { return referral }
             if let dnsError { return dnsError }
             let text = tr("所有上游查询失败：\(failures.joined(separator: "；"))", "All upstream queries failed: \(failures.joined(separator: "; "))")
             if offline { throw NetworkUnavailable(message: text) }

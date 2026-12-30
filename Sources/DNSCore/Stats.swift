@@ -33,13 +33,13 @@ struct Stats {
         let slot = Int(now.timeIntervalSince1970) / 10
         if buckets.last?.slot != slot {
             buckets.append((slot, Counters()))
-            buckets.removeAll { $0.slot <= slot - 30 }
+            buckets.removeAll { $0.slot <= slot - 30 || $0.slot > slot }
         }
         change(&buckets[buckets.count - 1].counters)
     }
     func recent(now: Date = Date()) -> Counters {
         let slot = Int(now.timeIntervalSince1970) / 10
-        return buckets.filter { $0.slot > slot - 30 }.reduce(Counters()) { $0 + $1.counters }
+        return buckets.filter { $0.slot > slot - 30 && $0.slot <= slot }.reduce(Counters()) { $0 + $1.counters }
     }
 }
 
@@ -49,8 +49,7 @@ final class SharedStats: Sendable {
     var current: Stats { state.withLockUnchecked { $0 } }
     func update(_ body: (inout Stats) -> Void) { state.withLockUnchecked { body(&$0) } }
     func record(_ change: (inout Counters) -> Void) {
-        let now = Date()
-        update { $0.record(now: now, change) }
+        update { $0.record(change) }
     }
 }
 

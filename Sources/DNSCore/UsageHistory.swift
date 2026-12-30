@@ -88,7 +88,11 @@ struct FrequentDomains {
     /// 现在的网络里可以刷新的常用域名，最常用的在前。
     func frequent(_ router: Router, now: Date) -> [CacheKey] {
         (shared.frequent(now: now) + (internals[router.historyGroup]?.frequent(now: now) ?? [])).filter { canRefresh($0.key, router) }
-            .sorted { $0.score > $1.score }.prefix(UsageHistory.refreshLimit).map(\.key)
+            .sorted {
+                if $0.score != $1.score { return $0.score > $1.score }
+                if $0.key.name != $1.key.name { return $0.key.name.wire.lexicographicallyPrecedes($1.key.name.wire) }
+                return ($0.key.type, $0.key.klass) < ($1.key.type, $1.key.klass)
+            }.prefix(UsageHistory.refreshLimit).map(\.key)
     }
 
     /// 现在的网络里用过、但还没有达到常用标准的域名数。

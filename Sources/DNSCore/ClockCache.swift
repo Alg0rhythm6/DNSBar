@@ -35,13 +35,14 @@ struct ClockCache {
 
     /// `isDead` 判断记录是否已经不能再用；指针遇到这样的记录会直接淘汰，不看标记。
     /// `touched` 表示这次写入来自真实的查询，而不是后台刷新或恢复。
-    mutating func insert(_ entry: CacheEntry, for key: CacheKey, touched: Bool = false, isDead: (CacheEntry) -> Bool) {
+    /// 返回被淘汰的键，供调用方更新它的另一种地址。
+    @discardableResult mutating func insert(_ entry: CacheEntry, for key: CacheKey, touched: Bool = false, isDead: (CacheEntry) -> Bool) -> CacheKey? {
         if let position = index[key] {
             slots[position]!.entry = entry
             if touched { slots[position]!.touched = true }
-            return
+            return nil
         }
-        if count >= capacity { evict(isDead) }
+        let evicted = count >= capacity ? evict(isDead) : nil
         // 新记录不带标记：只查过一次的域名不会挤掉常用的。
         let slot = Slot(key: key, entry: entry, used: false, touched: touched)
         if let position = free.popLast() {
@@ -51,6 +52,15 @@ struct ClockCache {
             index[key] = slots.count
             slots.append(slot)
         }
+        return evicted
+    }
+
+    /// 修改已有的否定回答，不触碰 CLOCK 使用标记，也不分配新槽位。
+    @discardableResult mutating func settle(_ key: CacheKey, config: Config, now: Date) -> Bool {
+        guard let position = index[key], let entry = slots[position]?.entry, !entry.isPositive,
+              let changed = entry.adjusted(for: key.otherAddress.flatMap({ peek($0) }), config: config, now: now) else { return false }
+        if changed.isFresh(now) { slots[position]?.entry = changed } else { remove(key) }
+        return true
     }
 
     /// 取出上次调用以来被查询过的记录。
@@ -96,9 +106,14 @@ struct ClockCache {
         return fresh
     }
 
-    mutating func resize(to newCapacity: Int, isDead: (CacheEntry) -> Bool) {
+    /// 每次淘汰后立即调整关联记录。若它也失效，就少淘汰一条，不必暂存所有被淘汰的键。
+    mutating func resize(to newCapacity: Int, onEvict: (inout ClockCache, CacheKey) -> Void = { _, _ in },
+                         isDead: (CacheEntry) -> Bool) {
         capacity = max(1, newCapacity)
-        while count > capacity { evict(isDead) }
+        while count > capacity {
+            let key = evict(isDead)
+            onEvict(&self, key)
+        }
         guard slots.count > capacity else { return }
         // 去掉空位，保持从指针开始的先后顺序。
         slots = (slots[hand...] + slots[..<hand]).filter { $0 != nil }
@@ -107,12 +122,15 @@ struct ClockCache {
     }
 
     /// 最多转两圈：第一圈清掉标记，第二圈必定能找到。
-    private mutating func evict(_ isDead: (CacheEntry) -> Bool) {
-        while count > 0 {
+    private mutating func evict(_ isDead: (CacheEntry) -> Bool) -> CacheKey {
+        precondition(count > 0)
+        while true {
             let position = hand
             hand = (hand + 1) % slots.count
             guard let slot = slots[position] else { continue }
-            if slot.used, !isDead(slot.entry) { slots[position]!.used = false } else { return remove(slot.key) }
+            if slot.used, !isDead(slot.entry) { slots[position]!.used = false; continue }
+            remove(slot.key)
+            return slot.key
         }
     }
 }

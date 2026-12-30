@@ -23,6 +23,26 @@ private struct ReferenceNames {
 }
 
 @Suite struct EncodingTests {
+    // 第一个回答是未压缩的别名，第二个的内容指向别名目标；重编码使该目标前移。
+    @Test(arguments: [2, 3, 4, 7, 8, 9, 12, 14]) func relocatedRData(_ type: Int) throws {
+        let q = try question("source.example", UInt16(type))
+        var input = q.errorResponse(0).encoded()
+        input[7] = 2
+        let source = q.questions[0].name.wire, target = try DNSName("dest.example").wire
+        input += source + [0, 5, 0, 1, 0, 0, 0, 60, 0, UInt8(target.count)]
+        let addr = UInt8(input.count)
+        input += target
+        let pointer: [UInt8] = [192, addr]
+        input += pointer + [0, UInt8(type), 0, 1, 0, 0, 0, 60, 0, type == 14 ? 4 : 2] + pointer
+        if type == 14 { input += pointer }
+        let decoded = try Message(input)
+        let expected = type == 14 ? target + target : target
+        #expect(decoded.answers.last?.data == expected)
+        let encoded = decoded.encoded()
+        #expect(encoded.count < input.count)
+        #expect(try Message(encoded).answers.last?.data == expected)
+    }
+
     private static func reference(_ message: Message) -> [UInt8] {
         func u16(_ value: Int) -> [UInt8] { [UInt8(value >> 8 & 0xFF), UInt8(value & 0xFF)] }
         var out = ReferenceNames(u16(Int(message.id)) + u16(Int(message.flags)) + u16(message.questions.count) + u16(message.answers.count) + u16(0) + u16(0))

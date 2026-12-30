@@ -82,7 +82,7 @@ import Testing
             }
             let stored = i == 1 || i == 512 ? now.addingTimeInterval(-120) : now
             let entry = CacheEntry(response, minimumTTL: 60, now: stored)
-            cache.update { $0.insert(entry, for: CacheKey(query)) { _ in false } }
+            _ = cache.update { $0.insert(entry, for: CacheKey(query)) { _ in false } }
         }
         let kept = try DNSName("n512.example")
         let counts = cache.pruneAndCount(now: now) { $0.message.questions[0].name == kept }

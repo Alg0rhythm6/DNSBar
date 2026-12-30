@@ -42,6 +42,7 @@ import os
         let u = try FakeUpstream { q,_ in
             let first = started.withLock { old in defer { old = true }; return !old }
             if first { _ = gate.wait(timeout:.now()+1.2) }
+            if q.questions[0].type == RRType.aaaa { return q.errorResponse(0) }
             var a = reply(q)
             a.answers[0].data = [192,0,2,first ? 1 : 2]
             return a
@@ -52,11 +53,11 @@ import os
         let ready = started.withLock { $0 }
         try #require(ready)
         let q = try question("host.example")
-        let foreground = await r.answer(q)
+        _ = try await r.refresh("host.example")
         gate.signal()
         await job.value
         let after = await r.answer(q)
-        #expect(after.answers[0].data == foreground.answers[0].data)
+        #expect(after.answers.first?.data == [192, 0, 2, 2])
     }
 
     @Test func disabledPrefetchFinishes() async throws {
@@ -183,23 +184,40 @@ extension SecondReviewTests {
     @Test func lateFailureKeepsFreshAnswer() async throws {
         let dir = temporary()
         defer { try? FileManager.default.removeItem(at: dir) }
-        try seed(dir)
-        let calls = OSAllocatedUnfairLock(initialState: 0), gate = DispatchSemaphore(value: 0)
-        defer { gate.signal() }
+        // 同键预取如今会合并。先触发过期刷新，再关闭过期回答，让前台独立查询。
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let success = DispatchSemaphore(value: 0), failure = DispatchSemaphore(value: 0)
+        defer { success.signal(); failure.signal() }
         let u = try FakeUpstream { q, _ in
-            if calls.withLock({ $0 += 1; return $0 }) == 1 { Thread.sleep(forTimeInterval: 0.1); return reply(q) }
-            _ = gate.wait(timeout: .now() + 1.2)
-            return q.errorResponse(2)
+            switch calls.withLock({ $0 += 1; return $0 }) {
+            case 1: return reply(q, ttl: 1)
+            case 2: _ = success.wait(timeout: .now() + 2); return reply(q)
+            default: _ = failure.wait(timeout: .now() + 2); return q.errorResponse(2)
+            }
         }
-        let r = try resolver(u, directory: dir), q = try question("host.example")
-        let job = Task { await r.prefetch(pause: .zero) }
-        for _ in 0..<150 where calls.withLock({ $0 }) < 1 { try await Task.sleep(for: .milliseconds(5)) }
+        var c = Config()
+        c.minimumTTL = 1
+        c.optimistic = true
+        let router = try Router(pool: u.pool)
+        let r = Resolver(config: c, router: router, store: SnapshotStore(directory: dir))
+        let q = try question("host.example")
+        _ = await r.answer(q)
+        try await Task.sleep(for: .milliseconds(1100))
+        try #require(r.cachedAnswer(q) != nil)
+        for _ in 0..<150 where calls.withLock({ $0 }) < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(calls.withLock { $0 } == 2)
+        c.optimistic = false
+        await r.update(config: c, router: router)
         async let foreground = r.answer(q)
-        await job.value
-        gate.signal()
+        for _ in 0..<150 where calls.withLock({ $0 }) < 3 { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(calls.withLock { $0 } == 3)
+        success.signal()
+        for _ in 0..<150 where r.cachedAnswer(q) == nil { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(r.cachedAnswer(q)?.rcode == 0)
+        failure.signal()
         #expect(await foreground.rcode == 0)
         #expect(await r.answer(q).rcode == 0)
-        #expect(calls.withLock { $0 } == 2)
+        #expect(calls.withLock { $0 } == 3)
     }
     @Test(arguments: [false, true]) func manualRefreshStopsOnClear(all: Bool) async throws {
         let dir = temporary()

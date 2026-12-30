@@ -9,6 +9,11 @@ public struct CacheKey: Hashable, Sendable {
     init(name: DNSName, type: UInt16, klass: UInt16, dnssecOK: Bool) {
         self.name = name; self.type = type; self.klass = klass; self.dnssecOK = dnssecOK
     }
+    var otherAddress: CacheKey? {
+        guard klass == 1, !dnssecOK, type == RRType.a || type == RRType.aaaa else { return nil }
+        return CacheKey(name: name, type: type == RRType.a ? RRType.aaaa : RRType.a, klass: klass, dnssecOK: false)
+    }
+
     init(_ query: Message) {
         let question = query.questions[0].lowercased
         name = question.name; type = question.type; klass = question.klass; dnssecOK = query.dnssecOK
@@ -47,11 +52,7 @@ public struct CacheEntry: Sendable {
             // 最早一条记录到期时整份响应失效。
             ttl = (message.answers + message.authorities + message.additionals).map(\.ttl).min() ?? 0
         } else if message.rcode == RCode.noError || message.rcode == RCode.nxDomain {
-            if !message.authorities.contains(where: { $0.type == RRType.ns }) {
-                ttl = message.authorities.compactMap { record in record.soaMinimum.map { min(record.ttl, $0) } }.min() ?? 0
-                // 只有别名而没有最终记录时，也不能超过别名自己的有效期。
-                ttl = message.answers.map(\.ttl).reduce(ttl, min)
-            }
+            ttl = Self.negativeTTL(message)
         } else if message.rcode == RCode.servFail {
             ttl = min(errorTTL, 30)
         }
@@ -60,6 +61,45 @@ public struct CacheEntry: Sendable {
         self.expiresAt = now.addingTimeInterval(Double(ttl))
         self.isExact = isExact
         self.isPositive = positive
+    }
+
+    /// 上游给“没有结果”的有效期；没有给出时为 0，不能保存。
+    private static func negativeTTL(_ message: Message) -> UInt32 {
+        if message.authorities.contains(where: { $0.type == RRType.ns }) { return 0 }
+        let ttl = message.authorities.compactMap { record in record.soaMinimum.map { min(record.ttl, $0) } }.min() ?? 0
+        // 只有别名而没有最终记录时，也不能超过别名自己的有效期。
+        return message.answers.map(\.ttl).reduce(ttl, min)
+    }
+
+    /// 上游明确回答“没有”：域名不存在，或没有所查询的类型。
+    private var isNegative: Bool { !isPositive && isConclusive }
+    private var upstreamExpiry: Date { storedAt.addingTimeInterval(Double(Self.negativeTTL(message))) }
+
+    /// 按设置重新确定“没有结果”保存多久，都从写入时算起，不短于上游给的有效期。partner 是同一域名的另一种地址。
+    ///
+    /// 只有 IPv4 或只有 IPv6 的域名，没有的那一种不必反复询问：另一种有可用地址时按最小 TTL 保存，
+    /// 但不超过那个地址的有效期；地址不可用后恢复原来的时间。
+    /// 不需要改变时返回 nil；返回的记录可能已经过期。
+    func adjusted(for partner: CacheEntry?, config: Config, now: Date) -> CacheEntry? {
+        guard isNegative, !isExact, isFresh(now), !message.dnssecOK, let type = message.questions.first?.type,
+              !RRType.dnssec.contains(type) else { return nil }
+        let isAddress = type == RRType.a || type == RRType.aaaa
+        let original = upstreamExpiry
+        guard original > storedAt else { return nil }
+        let deadline: Date
+        if isAddress, message.rcode == RCode.noError, let partner, partner.isPositive,
+           !partner.isExact, partner.isFresh(now) {
+            // 单地址族独立于“没有地址”设置，只限制额外延长的时间。经过别名得到的同样处理：那个地址本身也延长了。
+            deadline = max(original, min(storedAt.addingTimeInterval(Double(config.minimumTTL)), partner.expiresAt))
+        } else {
+            let seconds = message.rcode == RCode.nxDomain ? config.nxDomainTTL : isAddress ? config.noAddressTTL : config.noRecordTTL
+            deadline = max(original, storedAt.addingTimeInterval(Double(seconds)))
+        }
+        guard abs(deadline.timeIntervalSince(expiresAt)) > 0.001 else { return nil }
+        var message = message
+        // 延长后不再声称已验证。
+        if deadline > original { message.authenticData = false }
+        return CacheEntry(message: message, storedAt: storedAt, expiresAt: deadline)
     }
 
     /// 沿别名找到了所查询的记录才算有结果；只有别名属于否定回答（RFC 2308 第 2.2 节）。
@@ -107,9 +147,9 @@ public struct CacheEntry: Sendable {
         return CacheEntry(message: message, storedAt: storedAt, expiresAt: deadline, isExact: isExact)
     }
 
-    func isFresh(_ now: Date = Date()) -> Bool { expiresAt > now }
+    func isFresh(_ now: Date = Date()) -> Bool { storedAt <= now && expiresAt > now }
     func isStaleUsable(maxAge: Double, _ now: Date = Date()) -> Bool {
-        isPositive && !isExact && !message.dnssecOK && !RRType.dnssec.contains(message.questions.first?.type ?? 0)
+        storedAt <= now && isPositive && !isExact && !message.dnssecOK && !RRType.dnssec.contains(message.questions.first?.type ?? 0)
             && expiresAt.addingTimeInterval(maxAge) > now
     }
 
@@ -143,26 +183,78 @@ public struct CacheEntry: Sendable {
         // 否定回答按 SOA 里更短的时间缓存，客户端看到的 TTL 也不能超过这里剩余的时间。
         let limit = isPositive || !isConclusive ? UInt32.max : UInt32(clamping: Int(max(0, expiresAt.timeIntervalSince(now)).rounded()))
         reply.mapTTL { staleTTL ?? min(limit, $0 > elapsed ? $0 - elapsed : 0) }
+        if isNegative && expiresAt > upstreamExpiry.addingTimeInterval(0.001) {
+            // 只延长否定回答的 SOA 和它的别名，附加地址等记录仍按各自的 TTL 到期。
+            for index in reply.answers.indices { reply.answers[index].ttl = limit }
+            for index in reply.authorities.indices where reply.authorities[index].type == RRType.soa {
+                reply.authorities[index].ttl = limit
+            }
+            reply.authorities.removeAll { $0.type != RRType.soa && $0.ttl == 0 }
+            reply.additionals.removeAll { $0.ttl == 0 }
+        }
         return reply
     }
 }
 
 /// 启动、切组和磁盘增量合并都在计入容量前检查同一套恢复规则。
 struct SnapshotPolicy: Sendable {
-    let capacity: Int
-    let failureTTL: Int
+    var capacity: Int { config.cacheCapacity }
+    private let config: Config
     private let router: Router
 
     init(_ router: Router, _ config: Config) {
-        capacity = config.cacheCapacity
-        failureTTL = config.servfailTTL
+        self.config = config
         self.router = router
     }
 
-    func restore(_ entry: CacheEntry, now: Date) -> CacheEntry? {
+    private func restore(_ entry: CacheEntry, now: Date) -> CacheEntry? {
         guard entry.isFresh(now), let name = entry.message.questions.first?.name,
               !Router.isCaptivePortal(name), router.bootstrap[name.lowercased] == nil, !router.isLocalNetwork(name) else { return nil }
-        return entry.limitingFailureTTL(failureTTL, now: now)
+        return entry.limitingFailureTTL(config.servfailTTL, now: now)
+    }
+
+    /// 切组期间的新查询优先。只有配对后才能保留的否定记录先记下位置，
+    /// 不占用容量；正地址入选时再确认它是否仍可用。
+    func merge(_ saved: [CacheEntry], keeping current: [CacheEntry] = [], changes: SnapshotChanges? = nil,
+               now: Date) -> (cache: ClockCache, changed: Bool) {
+        var cache = ClockCache(capacity: capacity), changed = false
+        for entry in current { cache.insert(entry, for: CacheKey(entry.message)) { _ in false } }
+        var waiting: [CacheKey: Int] = [:]
+        var unsettled: [CacheKey] = []
+        for (index, old) in saved.enumerated() {
+            guard cache.count < capacity else { changed = true; break }
+            guard var entry = restore(old, now: now) else { changed = true; continue }
+            let key = CacheKey(entry.message)
+            guard changes?.excludes(key) != true, cache.peek(key) == nil else { continue }
+            if !entry.isPositive, let adjusted = entry.adjusted(for: key.otherAddress.flatMap({ cache.peek($0) }), config: config, now: now) {
+                if let other = key.otherAddress, cache.peek(other) == nil,
+                   entry.message.rcode == RCode.noError {
+                    if !adjusted.isFresh(now) {
+                        waiting[other] = index
+                        continue
+                    }
+                    // 单独也能保留。等配对确定后只调整一次，避免先延长再缩短丢失 AD 标志。
+                    unsettled.append(key)
+                } else {
+                    guard adjusted.isFresh(now) else { changed = true; continue }
+                    entry = adjusted
+                }
+            }
+            if entry.expiresAt != old.expiresAt { changed = true }
+            cache.insert(entry, for: key) { _ in false }
+            guard entry.isPositive, let other = key.otherAddress else { continue }
+            if let pending = waiting.removeValue(forKey: key) {
+                let candidate = saved[pending]
+                let paired = candidate.adjusted(for: entry, config: config, now: now) ?? candidate
+                if cache.count < capacity, cache.peek(other) == nil, paired.isFresh(now) {
+                    cache.insert(paired, for: other) { _ in false }
+                    if paired.expiresAt != candidate.expiresAt { changed = true }
+                } else { changed = true }
+            }
+            if cache.settle(other, config: config, now: now) { changed = true }
+        }
+        for key in unsettled where cache.settle(key, config: config, now: now) { changed = true }
+        return (cache, changed || !waiting.isEmpty)
     }
 }
 
@@ -204,14 +296,8 @@ actor SnapshotDisk {
             let now = Date()
             entries.removeAll { !$0.isFresh(now) }
             if entries.count < snapshot.policy.capacity {
-                var seen = Set(entries.map { CacheKey($0.message) })
-                for old in try store.load(group: group, identity: snapshot.identity) {
-                    guard let valid = snapshot.policy.restore(old, now: now) else { continue }
-                    let key = CacheKey(valid.message)
-                    guard !changes.excludes(key), seen.insert(key).inserted else { continue }
-                    entries.append(valid)
-                    if entries.count == snapshot.policy.capacity { break }
-                }
+                let saved = try store.load(group: group, identity: snapshot.identity)
+                entries = snapshot.policy.merge(saved, keeping: entries, changes: changes, now: now).cache.entries
             }
         }
         try store.save(group: group, identity: snapshot.identity, entries: entries)

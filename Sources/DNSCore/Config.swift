@@ -37,6 +37,14 @@ public struct Config: Codable, Hashable, Sendable {
     public var optimisticMaxAge = 3600
     public var optimisticAnswerTTL = 10
     public var servfailTTL = 5
+    /// 三种“没有结果”的最小保存时间，0 表示按上游给的时间；上游给得更长时不缩短，没有给出时不保存。
+    /// 没有所查询的地址，而且另一种地址也不可用。
+    public var noAddressTTL = 0
+    /// 域名存在，但没有 HTTPS、TXT、MX 等其他类型的记录。
+    public var noRecordTTL = 0
+    /// 域名不存在。
+    public var nxDomainTTL = 0
+    var negativeTTLs: [Int] { [noAddressTTL, noRecordTTL, nxDomainTTL] }
     /// 常用域名快过期时在后台提前刷新。
     public var prefetch = true
     /// 仅供测试的本机端口，默认关闭；接管系统 DNS 使用的是 53，不依赖它。
@@ -63,6 +71,7 @@ public struct Config: Codable, Hashable, Sendable {
         try require((1...30).contains(timeout), tr("上游超时必须为 1–30 秒", "Upstream timeout must be 1–30 seconds"))
         try require((1...604_800).contains(optimisticMaxAge) && (1...3600).contains(optimisticAnswerTTL), tr("过期缓存的保留时间或回答 TTL 超出范围", "The retention time or answer TTL for expired entries is out of range"))
         try require((0...30).contains(servfailTTL), tr("SERVFAIL 缓存必须为 0–30 秒", "Failure caching must be 0–30 seconds"))
+        try require(negativeTTLs.allSatisfy { (0...86_400).contains($0) }, tr("没有结果的保存时间必须为 0–86400 秒", "The time to keep negative answers must be 0–86400 seconds"))
         try require((1024...65_535).contains(localPort), tr("本地端口必须为 1024–65535", "The local port must be 1024–65535"))
         try require(!networkService.isEmpty && !networkService.hasPrefix("-"), tr("网络服务名称无效", "Invalid network service name"))
         var names = Set<String>()

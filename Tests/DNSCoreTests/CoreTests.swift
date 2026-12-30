@@ -8,10 +8,9 @@ import os
 /// 可控的本机假上游，用真实 UDP/TCP 端口验证收发。
 final class FakeUpstream: @unchecked Sendable {
     let port: UInt16
-    private let udp: Int32, tcp: Int32
-    private let lock = NSLock()
-    private var seen: [Message] = []
-    var queries: [Message] { lock.withLock { seen } }
+    private let udpSource: DispatchSourceRead, tcpSource: DispatchSourceRead
+    private let seen = OSAllocatedUnfairLock(initialState: [Message]())
+    var queries: [Message] { seen.withLock { $0 } }
 
     init(delay: Double = 0, _ handler: @escaping @Sendable (Message, Bool) -> Message?) throws {
         func bound(_ type: Int32, _ port: UInt16) -> (Int32, UInt16) {
@@ -31,41 +30,59 @@ final class FakeUpstream: @unchecked Sendable {
             (stream, port) = bound(SOCK_STREAM, 0)
             (datagram, udpPort) = bound(SOCK_DGRAM, port)
         }
-        try #require(udpPort == port)
+        guard udpPort == port, port != 0, listen(stream, 8) == 0,
+              fcntl(datagram, F_SETFL, O_NONBLOCK) == 0, fcntl(stream, F_SETFL, O_NONBLOCK) == 0 else {
+            close(stream); close(datagram)
+            throw DNSError("Failed to open test upstream")
+        }
         let tcp = stream, udp = datagram
-        listen(tcp, 8)
-        self.tcp = tcp; self.udp = udp; self.port = port
-        Thread.detachNewThread { [self] in
+        self.port = port
+        // 监听器不持有测试对象。取消与延迟回包在同一队列处理，避免向已复用的描述符写入。
+        let queue = DispatchQueue(label: "dnsbar.test.upstream")
+        let udpSource = DispatchSource.makeReadSource(fileDescriptor: udp, queue: queue)
+        let tcpSource = DispatchSource.makeReadSource(fileDescriptor: tcp, queue: queue)
+        self.udpSource = udpSource; self.tcpSource = tcpSource
+        udpSource.setCancelHandler { close(udp) }
+        tcpSource.setCancelHandler { close(tcp) }
+        udpSource.setEventHandler { [weak self, seen] in
             var buffer = [UInt8](repeating: 0, count: 65_535)
-            while true {
-                var peer = sockaddr_in(), size = socklen_t(MemoryLayout<sockaddr_in>.size)
-                let count = withUnsafeMutablePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(udp, &buffer, buffer.count, 0, $0, &size) } }
-                guard count > 0, let query = try? Message(Array(buffer[..<count])) else { return }
-                lock.withLock { seen.append(query) }
-                let target = peer, length = size
-                DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
-                    guard let reply = handler(query, false)?.encoded() else { return }
+            var peer = sockaddr_in(), size = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let count = withUnsafeMutablePointer(to: &peer) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(udp, &buffer, buffer.count, 0, $0, &size) } }
+            guard count > 0, let query = try? Message(Array(buffer[..<count])) else { return }
+            seen.withLock { $0.append(query) }
+            let target = peer, length = size
+            DispatchQueue.global().asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let reply = handler(query, false)?.encoded() else { return }
+                queue.async { [weak self] in
+                    guard self != nil else { return }
                     var target = target
                     _ = withUnsafePointer(to: &target) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(udp, reply, reply.count, 0, $0, length) } }
                 }
             }
         }
-        Thread.detachNewThread { [self] in
-            while true {
-                let client = accept(tcp, nil, nil)
-                if client < 0 { return }
-                var buffer = [UInt8](repeating: 0, count: 65_535)
-                let count = recv(client, &buffer, buffer.count, 0)
-                if count > 2, let query = try? Message(Array(buffer[2..<count])), let reply = handler(query, true)?.encoded() {
-                    lock.withLock { seen.append(query) }
-                    let bytes = [UInt8(reply.count >> 8), UInt8(reply.count & 255)] + reply
-                    send(client, bytes, bytes.count, 0)
-                }
-                close(client)
+        tcpSource.setEventHandler { [seen] in
+            let client = accept(tcp, nil, nil)
+            guard client >= 0 else { return }
+            DispatchQueue.global().async {
+                defer { close(client) }
+                var limit = timeval(tv_sec: 3, tv_usec: 0), yes: Int32 = 1
+                _ = fcntl(client, F_SETFL, 0)
+                setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
+                setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, 4)
+                var head = [UInt8](repeating: 0, count: 2)
+                guard recv(client, &head, 2, MSG_WAITALL) == 2 else { return }
+                let length = Int(head[0]) << 8 | Int(head[1])
+                var buffer = [UInt8](repeating: 0, count: length)
+                guard length > 0, recv(client, &buffer, length, MSG_WAITALL) == length,
+                      let query = try? Message(buffer), let reply = handler(query, true)?.encoded(), reply.count <= 65535 else { return }
+                seen.withLock { $0.append(query) }
+                let bytes = [UInt8(reply.count >> 8), UInt8(reply.count & 255)] + reply
+                send(client, bytes, bytes.count, 0)
             }
         }
+        udpSource.activate(); tcpSource.activate()
     }
-    deinit { shutdown(udp, SHUT_RDWR); close(udp); close(tcp) }
+    deinit { udpSource.cancel(); tcpSource.cancel() }
     var pool: UpstreamPool { get throws { try UpstreamPool([Upstream("udp://127.0.0.1:\(port)", timeout: 2)]) } }
 }
 
@@ -575,6 +592,17 @@ func resolver(_ upstream: FakeUpstream, _ change: (inout Config) -> Void = { _ i
 }
 
 @Suite struct ServerTests {
+    @Test func upstreamReleasesListeners() async throws {
+        weak var reference: FakeUpstream?
+        do {
+            let upstream = try FakeUpstream { q, _ in reply(q) }
+            reference = upstream
+            _ = try await upstream.pool.query(question("lifetime.example"))
+        }
+        for _ in 0..<50 where reference != nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(reference == nil)
+    }
+
     @Test func manyUDPClientsGetTheirOwnAnswersAndStopIsSafe() async throws {
         let upstream = try FakeUpstream(delay: 0.01) { query, _ in reply(query) }
         let server = try localServer(try resolver(upstream))
