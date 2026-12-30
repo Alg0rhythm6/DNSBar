@@ -1,0 +1,78 @@
+import Foundation
+import Testing
+@testable import DNSCore
+
+/// 域名压缩的对照写法：所有后缀都放进字典。结果必须与正式写法逐字节相同。
+private struct ReferenceNames {
+    var bytes: [UInt8]
+    private var offsets: [[UInt8]: Int] = [:]
+    init(_ header: [UInt8]) { bytes = header }
+
+    mutating func name(_ name: DNSName) {
+        var index = 0
+        while name.wire[index] != 0 {
+            let suffix = Array(name.wire[index...])
+            if let offset = offsets[suffix] { bytes += [0xC0 | UInt8(offset >> 8), UInt8(offset & 0xFF)]; return }
+            if bytes.count < 0x4000 { offsets[suffix] = bytes.count }
+            let end = index + 1 + Int(name.wire[index])
+            bytes += name.wire[index..<end]
+            index = end
+        }
+        bytes.append(0)
+    }
+}
+
+@Suite struct EncodingTests {
+    private static func reference(_ message: Message) -> [UInt8] {
+        func u16(_ value: Int) -> [UInt8] { [UInt8(value >> 8 & 0xFF), UInt8(value & 0xFF)] }
+        var out = ReferenceNames(u16(Int(message.id)) + u16(Int(message.flags)) + u16(message.questions.count) + u16(message.answers.count) + u16(0) + u16(0))
+        for question in message.questions { out.name(question.name); out.bytes += u16(Int(question.type)) + u16(Int(question.klass)) }
+        for record in message.answers {
+            out.name(record.name)
+            out.bytes += u16(Int(record.type)) + u16(Int(record.klass)) + u16(Int(record.ttl >> 16)) + u16(Int(record.ttl & 0xFFFF)) + u16(record.data.count) + record.data
+        }
+        return out.bytes
+    }
+
+    /// 随机域名里有大小写差异、任意字节、共同后缀和根域名；个别回答超过压缩指针能指到的 16 KB。
+    @Test func compressionMatchesTheReference() throws {
+        var random = SystemRandomNumberGenerator()
+        let labels = ["a", "b", "A", "www", "WWW", "com", "example", "cdn", "aa"].map { Array($0.utf8) }
+        func name() -> DNSName {
+            var wire: [UInt8] = []
+            for _ in 0..<Int.random(in: 0...6, using: &random) {
+                let odd = Int.random(in: 0..<12, using: &random) == 0
+                let label = odd ? (0..<Int.random(in: 1...30, using: &random)).map { _ in UInt8.random(in: 0...255, using: &random) } : labels.randomElement(using: &random)!
+                wire.append(UInt8(label.count)); wire += label
+            }
+            return DNSName(wire: wire + [0])
+        }
+        var large = 0
+        for round in 0..<2000 {
+            var message = Message()
+            message.id = .random(in: 0...UInt16.max, using: &random)
+            message.questions = [Question(name: name(), type: RRType.a)]
+            let count = round % 100 == 0 ? 1500 : Int.random(in: 0...40, using: &random)
+            message.answers = (0..<count).map { _ in
+                Record(name: name(), type: RRType.a, ttl: .random(in: 0...86_400, using: &random), data: (0..<Int.random(in: 0...16, using: &random)).map { _ in .random(in: 0...255, using: &random) })
+            }
+            let bytes = message.encoded()
+            if bytes.count > 0x4000 { large += 1 }
+            try #require(bytes == Self.reference(message))
+            try #require(try Message(bytes) == message)
+        }
+        #expect(large > 0)
+    }
+
+    /// 后缀多到要改用字典以后，列表和字典里的都要能找到。
+    @Test func compressesNamesOnBothSidesOfTheLimit() throws {
+        var message = try question("www.example.com")
+        let names = try (0..<40).map { try DNSName("h\($0).example.com") }
+        message.answers = (names + names).map { Record(name: $0, type: RRType.a, ttl: 60, data: [192, 0, 2, 1]) }
+        var once = message
+        once.answers = Array(message.answers.prefix(40))
+        // 重复的 40 条记录，域名都只占两个字节。
+        #expect(message.encoded().count - once.encoded().count == 40 * 16)
+        #expect(try Message(message.encoded()) == message)
+    }
+}

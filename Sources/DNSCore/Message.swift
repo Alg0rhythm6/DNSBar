@@ -136,23 +136,47 @@ struct Reader {
 
 struct Writer {
     var bytes: [UInt8] = []
+    /// 写过的域名后缀：在报文中的位置和长度。通常只有几个，逐个比较比建字典快。
+    private var recent: [(offset: Int, length: Int)] = []
+    /// 后缀很多时，其余的放进字典，避免逐个比较变慢。
     private var offsets: [ArraySlice<UInt8>: Int] = [:]
+    private static let recentLimit = 16
+
+    init() { bytes.reserveCapacity(512); recent.reserveCapacity(Self.recentLimit) }
 
     mutating func u16(_ value: UInt16) { bytes.append(UInt8(value >> 8)); bytes.append(UInt8(value & 0xFF)) }
     mutating func u32(_ value: UInt32) { u16(UInt16(value >> 16)); u16(UInt16(value & 0xFFFF)) }
 
     /// 只压缩大小写完全相同的后缀，保留客户端的原始拼写。
     mutating func name(_ name: DNSName) {
+        let wire = name.wire
         var index = 0
-        while name.wire[index] != 0 {
-            let suffix = name.wire[index...]
-            if let offset = offsets[suffix] { u16(0xC000 | UInt16(offset)); return }
-            if bytes.count < 0x4000 { offsets[suffix] = bytes.count }
-            let end = index + 1 + Int(name.wire[index])
-            bytes += name.wire[index..<end]
+        while wire[index] != 0 {
+            let length = wire.count - index
+            if let offset = recent.first(where: { $0.length == length && matches(wire, index, at: $0.offset) })?.offset ?? (offsets.isEmpty ? nil : offsets[wire[index...]]) {
+                u16(0xC000 | UInt16(offset)); return
+            }
+            if bytes.count < 0x4000 {
+                if recent.count < Self.recentLimit { recent.append((bytes.count, length)) } else { offsets[wire[index...]] = bytes.count }
+            }
+            let end = index + 1 + Int(wire[index])
+            bytes += wire[index..<end]
             index = end
         }
         bytes.append(0)
+    }
+
+    /// 报文中 offset 处的域名是否与 wire 从 start 开始的部分相同；遇到压缩指针就跳过去继续比。
+    private func matches(_ wire: [UInt8], _ start: Int, at offset: Int) -> Bool {
+        var index = start, position = offset
+        while true {
+            let length = Int(bytes[position])
+            if length & 0xC0 == 0xC0 { position = (length & 0x3F) << 8 | Int(bytes[position + 1]); continue }
+            guard wire[index] == bytes[position] else { return false }
+            if length == 0 { return true }
+            for step in 1...length where wire[index + step] != bytes[position + step] { return false }
+            index += 1 + length; position += 1 + length
+        }
     }
 }
 
