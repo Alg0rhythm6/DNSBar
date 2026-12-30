@@ -186,7 +186,7 @@ extension ReviewTests {
         c.upstreams = ["udp://127.0.0.1:\(u.port)"]
         c.profiles = ["A", "B", "C"].map { WifiProfile(name: $0, ssid: $0) }
         let config = c
-        func router(_ ssid: String) throws -> Router { var n = NetworkContext(); n.ssid = ssid; return try Router(config: config, network: n) }
+        @Sendable func router(_ ssid: String) throws -> Router { var n = NetworkContext(); n.ssid = ssid; return try Router(config: config, network: n) }
         let r = Resolver(config: c, router: try router("A"), store: SnapshotStore(directory: dir))
         _ = await r.answer(try question("a.example"))
         async let first: Void = r.update(config: config, router: router("B"))

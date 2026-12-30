@@ -75,4 +75,18 @@ private struct ReferenceNames {
         #expect(message.encoded().count - once.encoded().count == 40 * 16)
         #expect(try Message(message.encoded()) == message)
     }
+
+    /// 很深的域名反复出现时只展开一次，回答不会膨胀，也就不会拖慢其他查询。
+    @Test func deepNamesAreExpandedOnlyOnce() throws {
+        var message = try question("example")
+        let names = try (1...120).map { try DNSName(String(repeating: "x.", count: $0) + "example") }
+        func records(_ names: some Sequence<DNSName>) -> [Record] { names.map { Record(name: $0, type: RRType.a, ttl: 60, data: [192, 0, 2, 1]) } }
+        message.answers = records(names)
+        let once = message.encoded()
+        message.answers += records((0..<3000).map { names[119 - $0 % 60] })
+        let bytes = message.encoded()
+        // 重复的记录，域名都只占两个字节。
+        #expect(bytes.count - once.count == 3000 * 16)
+        #expect(try Message(bytes) == message)
+    }
 }

@@ -3,6 +3,7 @@ import Localization
 
 public struct WifiProfile: Codable, Hashable, Sendable, Identifiable {
     public var id = UUID()
+    var historyGroup: String { "id:\(id.uuidString)" }
     public var name: String
     public var ssid: String
     public var searchDomain: String
@@ -58,7 +59,9 @@ public struct Config: Codable, Hashable, Sendable {
         try require((1024...65_535).contains(localPort), tr("本地端口必须为 1024–65535", "The local port must be 1024–65535"))
         try require(!networkService.isEmpty && !networkService.hasPrefix("-"), tr("网络服务名称无效", "Invalid network service name"))
         var names = Set<String>()
+        var ids = Set<UUID>()
         for profile in profiles {
+            try require(ids.insert(profile.id).inserted, tr("Wi-Fi 配置标识重复", "Duplicate Wi-Fi profile ID"))
             try require(!profile.name.isEmpty && names.insert(profile.name).inserted, tr("Wi-Fi 配置名称为空或重复", "A Wi-Fi profile name is empty or duplicated"))
             try require(!profile.ssid.isEmpty, tr("“\(profile.name)”缺少 Wi-Fi 名称", "“\(profile.name)” has no Wi-Fi name"))
             for domain in profile.domains + (profile.searchDomain.isEmpty ? [] : [profile.searchDomain]) { _ = try DNSName(domain) }

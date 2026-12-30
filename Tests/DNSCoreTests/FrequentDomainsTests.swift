@@ -48,7 +48,7 @@ import Testing
         try await r.save()
         let saved = try load()
         #expect(Self.names(saved.shared) == ["www.example"])
-        #expect(Self.names(saved.internals["profile:Office"]) == ["hr.corp.example"])
+        #expect(Self.names(saved.internals[office.historyGroup]) == ["hr.corp.example"])
         // 重启后回到原来的网络，内部域名仍算常用。
         #expect(await Resolver(config: c, router: office, store: store).usage().frequentDomains == 2)
     }
@@ -90,7 +90,7 @@ import Testing
         for (name, type) in [("often.example", RRType.aaaa), ("once.example", RRType.a), ("once.example", RRType.aaaa), ("two.example", RRType.a)] {
             shared.restore(CacheKey(try question(name, type)), .init(score: 1, updated: Date()))
         }
-        try store.save(FrequentDomains(shared: shared, internals: ["profile:Office": try Self.history(["hr.corp.example"], score: 1), "profile:Lab": try Self.history(["pc.lab.example"], score: 1)]))
+        try store.save(FrequentDomains(shared: shared, internals: [c.profiles[0].historyGroup: try Self.history(["hr.corp.example"], score: 1), c.profiles[1].historyGroup: try Self.history(["pc.lab.example"], score: 1)]))
         let r = Resolver(config: c, router: try Self.router(c, "Office", open), store: store)
         var usage = await r.usage()
         #expect(usage.frequentDomains == 1 && usage.learningDomains == 3)
@@ -103,21 +103,21 @@ import Testing
         defer { try? FileManager.default.removeItem(at: dir) }
         let open = try FakeUpstream { q, _ in reply(q) }
         var c = Self.config(open)
-        let office = try Self.router(c, "Office", open), internals = ["profile:Office": try Self.history(["hr.corp.example"]), "profile:Lab": try Self.history(["pc.lab.example"])]
+        let office = try Self.router(c, "Office", open), internals = [c.profiles[0].historyGroup: try Self.history(["hr.corp.example"]), c.profiles[1].historyGroup: try Self.history(["pc.lab.example"])]
         try store.save(FrequentDomains(shared: try Self.history(["www.example", "b.example"]), internals: internals))
         let r = Resolver(config: c, router: office, store: store)
         // 清除一个域名对所有网络都有效。
         _ = try await r.flush("www.example")
         _ = try await r.flush("pc.lab.example")
         var saved = try load()
-        #expect(Self.names(saved.shared) == ["b.example"] && Self.names(saved.internals["profile:Lab"]).isEmpty)
+        #expect(Self.names(saved.shared) == ["b.example"] && Self.names(saved.internals[c.profiles[1].historyGroup]).isEmpty)
         // 清空：公共记录和当前网络的内部记录，其他网络的保留。
         try store.save(FrequentDomains(shared: try Self.history(["b.example"]), internals: internals))
         let second = Resolver(config: c, router: office, store: store)
         _ = try await second.flushAll()
         saved = try load()
-        #expect(Self.names(saved.shared).isEmpty && Self.names(saved.internals["profile:Office"]).isEmpty)
-        #expect(Self.names(saved.internals["profile:Lab"]) == ["pc.lab.example"])
+        #expect(Self.names(saved.shared).isEmpty && Self.names(saved.internals[office.historyGroup]).isEmpty)
+        #expect(Self.names(saved.internals[c.profiles[1].historyGroup]) == ["pc.lab.example"])
         // 关闭功能删除全部。
         c.prefetch = false
         await second.update(config: c, router: office)

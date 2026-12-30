@@ -53,7 +53,7 @@ struct UsageHistory {
 /// 而是按网络各存一份，只在对应的网络里提前刷新。
 struct FrequentDomains {
     private(set) var shared = UsageHistory()
-    /// 以缓存组为键。配置删除后仍然保留，用来记住这些域名是内部的。
+    /// 以配置 UUID 为键。旧版按名称保存的历史仅用于识别内部域名，不参与预取。
     private(set) var internals: [String: UsageHistory] = [:]
 
     init() {}
@@ -69,7 +69,7 @@ struct FrequentDomains {
             if router.isInternal(key.name) {
                 // 无法确认网络时只回答，不记录。
                 guard router.hasMatchedProfile else { continue }
-                if internals[router.group, default: UsageHistory()].record(key, now: now) { changed = true }
+                if internals[router.historyGroup, default: UsageHistory()].record(key, now: now) { changed = true }
             } else if !router.isConfigured(key.name), !known.contains(key.name) {
                 if shared.record(key, now: now) { changed = true }
             }
@@ -79,18 +79,18 @@ struct FrequentDomains {
 
     /// 现在的网络里可以主动刷新这条记录。
     func canRefresh(_ key: CacheKey, _ router: Router) -> Bool {
-        if router.isInternal(key.name) { return router.hasMatchedProfile && internals[router.group]?.items[key] != nil }
+        if router.isInternal(key.name) { return router.hasMatchedProfile && internals[router.historyGroup]?.items[key] != nil }
         return shared.items[key] != nil && !router.isConfigured(key.name)
     }
     /// 现在的网络里可以刷新的常用域名，最常用的在前。
     func frequent(_ router: Router, now: Date) -> [CacheKey] {
-        (shared.frequent(now: now) + (internals[router.group]?.frequent(now: now) ?? [])).filter { canRefresh($0.key, router) }
+        (shared.frequent(now: now) + (internals[router.historyGroup]?.frequent(now: now) ?? [])).filter { canRefresh($0.key, router) }
             .sorted { $0.score > $1.score }.prefix(UsageHistory.refreshLimit).map(\.key)
     }
 
     /// 现在的网络里用过、但还没有达到常用标准的域名数。
     func learningCount(_ router: Router, now: Date) -> Int {
-        let histories = [shared, internals[router.group] ?? UsageHistory()]
+        let histories = [shared, internals[router.historyGroup] ?? UsageHistory()]
         func names(_ keys: [CacheKey]) -> Set<DNSName> { Set(keys.filter { canRefresh($0, router) }.map(\.name)) }
         return names(histories.flatMap { $0.remembered(now: now).keys }).subtracting(names(histories.flatMap { $0.frequent(now: now).map(\.key) })).count
     }

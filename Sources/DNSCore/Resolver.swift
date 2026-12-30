@@ -613,7 +613,7 @@ public actor Resolver {
         revokeAll()
         cache.replace(ClockCache(capacity: config.cacheCapacity), config)
         // 清空时连使用历史一起忘掉；其他网络的内部域名不受影响。
-        history.removeAll(in: router.group); historyDirty = true
+        history.removeAll(in: router.historyGroup); historyDirty = true
         revision += 1
         try await save()
         return tr("已清空当前组的 \(count) 条缓存", "Cleared \(plural(count, "cache entry", "cache entries")) for the current profile")
@@ -660,7 +660,8 @@ public actor Resolver {
         guard !updates.isEmpty else { throw DNSError(tr("上游响应不可缓存，未修改缓存", "The upstream response can't be cached; the cache was not modified")) }
         // 许可已撤销的，说明期间有更晚发出的查询写入了更新的结果，保留那一份。
         // 等待其他类型时可能已经过期，写入前重新检查，只统计真正写入的。
-        var written = 0, removed = 0, superseded = 0
+        var inserted: [CacheKey] = []
+        var removed = 0, superseded = 0
         // 按否定查询各自的发出时间和许可清理并发请求。先清理再整批写入，
         // 避免同批 AAAA 误报导致有效的 A 回答被撤销。
         let sameBatch = Set(granted)
@@ -672,14 +673,16 @@ public actor Resolver {
             guard permits[permit] != nil else { superseded += 1; continue }
             if entry.isFresh() {
                 insert(entry, for: key)
-                written += 1
+                inserted.append(key)
             } else {
                 if cache.update({ $0.peek(key) }) != nil { removed += 1 }
                 remove(key)
             }
             revokeOlder(than: permit, key)
         }
-        if written + removed > 0 { try await save() }
+        // 同批次后插入的记录可能挤掉先前的记录，只报告提交结束时仍保留的条数。
+        let written = cache.update { cache in inserted.count { cache.peek($0) != nil } }
+        if !inserted.isEmpty || removed > 0 { try await save() }
         if written > 0 { return tr("已刷新 \(name) 的 \(written) 条缓存", "Refreshed \(plural(written, "cache entry", "cache entries")) for \(name)") }
         if removed > 0 { return tr("上游的新回答不能缓存，已删除 \(name) 的 \(removed) 条旧缓存", "The new upstream response can't be cached; removed \(plural(removed, "old cache entry", "old cache entries")) for \(name)") }
         if superseded > 0 { return tr("\(name) 期间已有更新的查询结果，保留那一份", "A newer result for \(name) arrived meanwhile and was kept") }

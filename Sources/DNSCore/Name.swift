@@ -16,9 +16,14 @@ public struct DNSName: Hashable, Sendable, CustomStringConvertible {
 
     public init(_ text: String) throws {
         var text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.contains(where: { "/\\@:#?%[]".contains($0) }) else {
+            throw DNSError(tr("域名无效：\(text)", "Invalid domain name: \(text)"))
+        }
         if !text.allSatisfy(\.isASCII) {
-            // 中文等国际化域名转换为 punycode。
-            guard let host = URL(string: "https://\(text)/")?.host(percentEncoded: true),
+            // 只设置主机名，避免把域名的一部分解释成 URL 的用户信息或路径。
+            var components = URLComponents()
+            components.host = text
+            guard let host = components.encodedHost,
                   host.allSatisfy(\.isASCII), !host.contains("%") else { throw DNSError(tr("域名无效：\(text)", "Invalid domain name: \(text)")) }
             text = host
         }

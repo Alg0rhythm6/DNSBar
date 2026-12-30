@@ -88,6 +88,7 @@ public struct EDNS: Hashable, Sendable {
 }
 
 struct Reader {
+    static let maxJumps = 32
     let bytes: [UInt8]
     var offset = 0
 
@@ -115,7 +116,7 @@ struct Reader {
                 // 指针只能严格向前，避免循环。
                 // 正常报文只跳几次；限制次数，防止恶意报文用很长的指针链拖住解析。
                 jumps += 1
-                guard target < lowest, jumps <= 32 else { throw DNSError(tr("域名压缩指针无效", "Invalid domain name compression pointer")) }
+                guard target < lowest, jumps <= Self.maxJumps else { throw DNSError(tr("域名压缩指针无效", "Invalid domain name compression pointer")) }
                 if end == nil { end = position + 2 }
                 position = target; lowest = target
             } else if length > 63 {
@@ -150,20 +151,43 @@ struct Writer {
     /// 只压缩大小写完全相同的后缀，保留客户端的原始拼写。
     mutating func name(_ name: DNSName) {
         let wire = name.wire
-        var index = 0
+        var index = 0, whole = false
         while wire[index] != 0 {
             let length = wire.count - index
-            if let offset = recent.first(where: { $0.length == length && matches(wire, index, at: $0.offset) })?.offset ?? (offsets.isEmpty ? nil : offsets[wire[index...]]) {
-                u16(0xC000 | UInt16(offset)); return
+            let known = recent.firstIndex { $0.length == length && matches(wire, index, at: $0.offset) }
+            if !whole, let offset = known.map({ recent[$0].offset }) ?? (offsets.isEmpty ? nil : offsets[wire[index...]]) {
+                if canReference(offset, length: length) { u16(0xC000 | UInt16(offset)); return }
+                // 引用链太长：把余下部分完整写一遍，之后都引用这一份，不会反复展开。
+                whole = true
             }
             if bytes.count < 0x4000 {
-                if recent.count < Self.recentLimit { recent.append((bytes.count, length)) } else { offsets[wire[index...]] = bytes.count }
+                if let known { recent[known].offset = bytes.count }
+                else if recent.count < Self.recentLimit { recent.append((bytes.count, length)) }
+                else { offsets[wire[index...]] = bytes.count }
             }
             let end = index + 1 + Int(wire[index])
             bytes += wire[index..<end]
             index = end
         }
         bytes.append(0)
+    }
+
+    /// 每个指针目标至少包含一个标签，短后缀不可能超过解码器的跳转上限。
+    /// 长链达到上限时返回 false，由调用方把余下部分完整写一遍。
+    private func canReference(_ offset: Int, length: Int) -> Bool {
+        if length <= Reader.maxJumps * 2 + 1 { return true }
+        var position = offset, jumps = 1
+        while bytes[position] != 0 {
+            let size = Int(bytes[position])
+            if size & 0xC0 == 0xC0 {
+                jumps += 1
+                guard jumps <= Reader.maxJumps else { return false }
+                position = (size & 0x3F) << 8 | Int(bytes[position + 1])
+            } else {
+                position += size + 1
+            }
+        }
+        return true
     }
 
     /// 报文中 offset 处的域名是否与 wire 从 start 开始的部分相同；遇到压缩指针就跳过去继续比。

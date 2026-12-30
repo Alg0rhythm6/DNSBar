@@ -30,12 +30,14 @@ public struct Router: Sendable {
     let bootstrap: [DNSName: UpstreamPool]
     /// 缓存分组名称，每组一个快照文件。
     public let group: String
+    /// 配置改名仍沿用原历史，删除后同名新建则另起一份。
+    let historyGroup: String
     /// 上游、规则或网络变化后，旧答案不能继续使用。
     public let identity: String
 
     public init(pool: UpstreamPool) {
         hasMatchedProfile = false
-        publicPool = pool; networkPool = nil; routes = []; internalSuffixes = []; bootstrap = [:]; group = "default"; identity = pool.identity
+        publicPool = pool; networkPool = nil; routes = []; internalSuffixes = []; bootstrap = [:]; group = "default"; historyGroup = "default"; identity = pool.identity
     }
 
     public init(config: Config, network: NetworkContext) throws { try self.init(config: config, network: network, networkPool: nil) }
@@ -69,7 +71,8 @@ public struct Router: Sendable {
         self.routes = routes.sorted { $0.suffix.labelCount > $1.suffix.labelCount }
         internalSuffixes = try config.profiles.flatMap(\.domains).map { try DNSName($0).lowercased }
         group = profile.map { "profile:\($0.name)" } ?? "default"
-        var parts = [publicPool.identity, profile.map { "profile:\($0.name)" } ?? "network:\(network.ssid ?? "")|\(network.fingerprint)"]
+        historyGroup = profile?.historyGroup ?? "default"
+        var parts = [publicPool.identity, profile == nil ? "network:\(network.ssid ?? "")|\(network.fingerprint)" : historyGroup]
         parts += self.routes.map { "\($0.suffix)=\($0.pool?.identity ?? "unavailable")" }
         // 网络原有 DNS 变化后，上游主机名的地址要重新解析。
         parts += bootstrap.map { "bootstrap:\($0.key)=\($0.value.identity)" }.sorted()
