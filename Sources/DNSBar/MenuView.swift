@@ -15,7 +15,6 @@ struct MenuView: View {
             header
             if let problem = model.problem { message(problem, icon: "exclamationmark.triangle.fill", tint: .orange) { model.problem = nil } }
             if let notice = model.notice { message(notice, icon: "info.circle.fill", tint: .blue) { model.notice = nil } }
-            if model.problem != nil, model.portBusy { oldServiceHint }
             networkSection
             statistics
             lookup
@@ -50,7 +49,7 @@ struct MenuView: View {
                     get: { model.takeover == .on },
                     set: { on in Task { if on { await model.enableTakeover() } else { await model.disableTakeover() } } }
                 ))
-                .toggleStyle(.switch).labelsHidden().disabled(model.takeover == .working)
+                .toggleStyle(.switch).labelsHidden().disabled(model.transitioning)
             }
             if model.pausedUntil != nil {
                 Button(tr("立即恢复", "Resume Now")) { model.endPause() }.controlSize(.small)
@@ -62,7 +61,7 @@ struct MenuView: View {
             if model.takeover == .needsApproval {
                 HStack {
                     Button(tr("打开系统设置…", "Open System Settings…")) { HelperClient.openSystemSettings() }
-                    Button(tr("取消", "Cancel")) { Task { await model.disableTakeover() } }
+                    Button(tr("取消", "Cancel")) { Task { await model.disableTakeover() } }.disabled(model.transitioning)
                 }
             }
         }
@@ -90,20 +89,6 @@ struct MenuView: View {
             Text(text).font(.callout).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button(tr("关闭提示", "Dismiss"), systemImage: "xmark", action: dismiss).labelStyle(.iconOnly).buttonStyle(.borderless)
-        }
-    }
-
-    private var oldServiceHint: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(tr("如果是旧的 Rust 服务，请在终端卸载它（会保留配置）：", "If it's the old Rust service, uninstall it in Terminal (settings are kept):")).font(.caption).foregroundStyle(.secondary)
-            HStack {
-                Text("sudo rust-dns uninstall").font(.caption.monospaced()).textSelection(.enabled)
-                Spacer()
-                Button(tr("复制", "Copy")) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString("sudo rust-dns uninstall", forType: .string)
-                }.controlSize(.small)
-            }
         }
     }
 

@@ -79,10 +79,21 @@ struct ClockCache {
         }
     }
 
-    mutating func removeAll(in range: Range<Int>, where shouldRemove: (CacheEntry) -> Bool) {
-        for position in range {
-            if let slot = slots[position], shouldRemove(slot.entry) { remove(slot.key) }
+    func matching(_ name: DNSName, in range: Range<Int>) -> [(key: CacheKey, value: CacheEntry)] {
+        slots[range].compactMap { slot in
+            guard let slot, slot.key.name == name else { return nil }
+            return (slot.key, slot.entry)
         }
+    }
+
+    mutating func pruneAndCount(in range: Range<Int>, now: Date, keepStale: (CacheEntry) -> Bool) -> Int {
+        var fresh = 0
+        for position in range {
+            guard let slot = slots[position] else { continue }
+            if slot.entry.isFresh(now) { fresh += 1 }
+            else if !keepStale(slot.entry) { remove(slot.key) }
+        }
+        return fresh
     }
 
     mutating func resize(to newCapacity: Int, isDead: (CacheEntry) -> Bool) {

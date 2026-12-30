@@ -27,6 +27,8 @@ jobs:
         with:
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
           persist-credentials: false
+      - name: Test release tag
+        run: swift test --no-parallel
       # Ad-hoc signature: there is no Developer ID certificate here, so this build can't manage the system DNS.
       - name: Build
         run: SIGN_IDENTITY=- ./build.sh

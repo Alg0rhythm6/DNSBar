@@ -89,4 +89,47 @@ private struct ReferenceNames {
         #expect(bytes.count - once.count == 3000 * 16)
         #expect(try Message(bytes) == message)
     }
+
+    /// 一次加很多标签的深层域名，在能记录位置的范围之外反复出现，每次也只占两个字节。
+    @Test(arguments: [1, 31, 32, 33, 64], [1, 5, 60]) func deepNamesStaySmallPastTheOffsetLimit(_ depth: Int, _ step: Int) throws {
+        var message = try question("example")
+        func name(_ count: Int) throws -> DNSName { try DNSName(String(repeating: "x.", count: count) + "example") }
+        func record(_ name: DNSName) -> Record { Record(name: name, type: RRType.a, ttl: 60, data: [192, 0, 2, 1]) }
+        let deepest = try name(min(depth + step, 120))
+        message.answers = try (1...depth).map { record(try name($0)) } + [record(deepest)]
+        message.answers += Array(repeating: record(try DNSName("example")), count: 1200)
+        let once = message.encoded()
+        try #require(once.count > 0x4000)
+        message.answers += Array(repeating: record(deepest), count: 800)
+        let bytes = message.encoded()
+        #expect(bytes.count - once.count == 800 * 16)
+        #expect(try Message(bytes) == message)
+    }
+
+    /// 内容里的域名也压缩；不允许压缩的类型和不合格式的内容原样写出。
+    @Test func compressesNamesInsideRecordData() throws {
+        func wire(_ name: String) throws -> [UInt8] { try DNSName(name).wire }
+        let host = try wire("Mail.example.com"), tail = [UInt8](repeating: 7, count: 20)
+        // 域名只剩一个指针，或一个标签加指针。
+        let cases: [(type: UInt16, data: [UInt8], length: Int)] = [
+            (RRType.ns, try wire("example.com"), 2), (RRType.cname, host, 7), (RRType.ptr, host, 7),
+            (RRType.mx, [0, 10] + host, 9), (RRType.soa, try wire("example.com") + host + tail, 29),
+            (RRType.srv, [0, 1, 0, 2, 0, 80] + host, 6 + host.count), (39, host, host.count), (RRType.txt, host, host.count),
+        ]
+        for item in cases {
+            var message = try question("example.com", item.type)
+            let empty = message.encoded().count
+            message.answers = [Record(name: try DNSName("example.com"), type: item.type, ttl: 60, data: item.data)]
+            let bytes = message.encoded()
+            #expect(bytes.count - empty == 12 + item.length, "类型 \(item.type)")
+            #expect(try Message(bytes) == message, "类型 \(item.type)")
+        }
+        for data in [[], [3, 97], [0, 10], [0xC0, 12], host + [1]] as [[UInt8]] {
+            for type in [RRType.ns, RRType.mx, RRType.soa] {
+                var message = try question("example.com", type)
+                message.answers = [Record(name: .root, type: type, ttl: 60, data: data)]
+                #expect(Array(message.encoded().suffix(data.count + 2)) == [0, UInt8(data.count)] + data)
+            }
+        }
+    }
 }

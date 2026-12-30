@@ -20,6 +20,31 @@ public struct Router: Sendable {
         name.wire.count == captivePortal.wire.count && name.lowercased == captivePortal
     }
 
+    /// 只在局域网里有意义的名称和私有地址的反向查询（RFC 6303、6761、8375）。公共 DNS 回答不了，还会看到设备名称。
+    private static let localSuffixes: [DNSName] = {
+        let names = ["localhost", "local", "localdomain", "lan", "home", "home.arpa", "corp", "internal", "intranet", "private",
+                     "10.in-addr.arpa", "127.in-addr.arpa", "254.169.in-addr.arpa", "168.192.in-addr.arpa",
+                     "c.f.ip6.arpa", "d.f.ip6.arpa", "8.e.f.ip6.arpa", "9.e.f.ip6.arpa", "a.e.f.ip6.arpa", "b.e.f.ip6.arpa"]
+            + (16...31).map { "\($0).172.in-addr.arpa" } + (64...127).map { "\($0).100.in-addr.arpa" }
+        return names.map { try! DNSName($0) }
+    }()
+    private static let localTopLabels = Set(localSuffixes.map { topLabel($0) })
+    private static func topLabel(_ name: DNSName) -> ArraySlice<UInt8> {
+        var index = 0, last = 0
+        while name.wire[index] != 0 { last = index; index += Int(name.wire[index]) + 1 }
+        return name.wire[last...]
+    }
+    /// 由当前网络的 DNS 回答，不发给公共上游，也不缓存：换网络后含义不同，设备地址也常变。
+    /// 配置里写明的内部域名和 DoH 上游的主机名按各自的规则处理。
+    func isLocalNetwork(_ name: DNSName) -> Bool {
+        let name = name.lowercased
+        guard name != .root, bootstrap[name] == nil, !isInternal(name) else { return false }
+        // 只有一段的名称，例如 printer。
+        if Int(name.wire[0]) + 2 == name.wire.count { return true }
+        // 先比较最后一段，普通域名不必逐个比较。
+        return Self.localTopLabels.contains(Self.topLabel(name)) && Self.localSuffixes.contains { name.isWithin($0) }
+    }
+
     let publicPool: UpstreamPool
     let networkPool: UpstreamPool?
     let routes: [Route]
@@ -30,7 +55,7 @@ public struct Router: Sendable {
     let bootstrap: [DNSName: UpstreamPool]
     /// 缓存分组名称，每组一个快照文件。
     public let group: String
-    /// 配置改名仍沿用原历史，删除后同名新建则另起一份。
+    /// 配置改名仍沿用原历史；删除后同名新建，或改用于别的网络，则另起一份。以 `group` 开头。
     let historyGroup: String
     /// 上游、规则或网络变化后，旧答案不能继续使用。
     public let identity: String
@@ -70,7 +95,7 @@ public struct Router: Sendable {
         }
         self.routes = routes.sorted { $0.suffix.labelCount > $1.suffix.labelCount }
         internalSuffixes = try config.profiles.flatMap(\.domains).map { try DNSName($0).lowercased }
-        group = profile.map { "profile:\($0.name)" } ?? "default"
+        group = profile?.cacheGroup ?? "default"
         historyGroup = profile?.historyGroup ?? "default"
         var parts = [publicPool.identity, profile == nil ? "network:\(network.ssid ?? "")|\(network.fingerprint)" : historyGroup]
         parts += self.routes.map { "\($0.suffix)=\($0.pool?.identity ?? "unavailable")" }
@@ -102,6 +127,10 @@ public struct Router: Sendable {
             return pool
         }
         if let pool = bootstrap[name] { return pool }
+        if isLocalNetwork(name) {
+            guard let networkPool else { throw DNSError(tr("网络 DNS 暂不可用，局域网名称没有发送到公共上游", "The network DNS is unavailable; the local name was not sent to public upstreams")) }
+            return networkPool
+        }
         return publicPool
     }
 }

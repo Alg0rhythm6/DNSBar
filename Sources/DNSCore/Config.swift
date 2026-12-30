@@ -1,9 +1,16 @@
+import CryptoKit
 import Foundation
 import Localization
 
 public struct WifiProfile: Codable, Hashable, Sendable, Identifiable {
     public var id = UUID()
-    var historyGroup: String { "id:\(id.uuidString)" }
+    /// 缓存文件按标识命名，改显示名称不影响。
+    var cacheGroup: String { "id:\(id.uuidString)" }
+    /// 同一个配置改用于别的网络时，内部域名的历史另起一份。
+    var historyGroup: String {
+        let network = SHA256.hash(data: Data("\(ssid)\n\(searchDomain.lowercased())".utf8)).prefix(8)
+        return cacheGroup + ":" + network.map { String(format: "%02x", $0) }.joined()
+    }
     public var name: String
     public var ssid: String
     public var searchDomain: String
@@ -84,13 +91,13 @@ public struct Config: Codable, Hashable, Sendable {
     public func selectedProfile(ssid: String?, searchDomains: [String]) -> WifiProfile? {
         if let fixedProfile { return profiles.first { $0.name == fixedProfile } }
         let found = Set(searchDomains.compactMap { try? DNSName($0).lowercased })
-        return profiles.first { profile in
-            // 名称不可读时，只有带搜索域条件的配置才能自动匹配。
-            guard ssid == profile.ssid || (ssid == nil && !profile.searchDomain.isEmpty) else { return false }
-            if profile.searchDomain.isEmpty { return true }
-            guard let wanted = try? DNSName(profile.searchDomain).lowercased else { return false }
+        // 同一个 SSID 下优先匹配搜索域，同等条件保持配置顺序。
+        let specific = profiles.first { profile in
+            guard ssid == nil || ssid == profile.ssid, !profile.searchDomain.isEmpty,
+                  let wanted = try? DNSName(profile.searchDomain).lowercased else { return false }
             return found.contains(wanted)
         }
+        return specific ?? profiles.first { $0.ssid == ssid && $0.searchDomain.isEmpty }
     }
 
     /// 旧版本的设置文件缺少新增项时使用默认值，不影响其余设置。
@@ -123,68 +130,5 @@ public struct Config: Codable, Hashable, Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try encoder.encode(self).write(to: url, options: .atomic)
-    }
-
-    /// 导入 Rust 版的 config.toml。只处理它会生成的 TOML 子集；接管开关不自动沿用。
-    public init(rustTOML text: String) throws {
-        var section = "", pending = "", start = 0
-        for (index, raw) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            var quoted = false
-            let line = String(raw.prefix { character in
-                if character == "\"" { quoted.toggle() }
-                return character != "#" || quoted
-            }).trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
-            if pending.isEmpty, line.hasPrefix("["), line.hasSuffix("]"), !line.contains("=") {
-                section = line
-                if section == "[[wifi_profiles]]" { profiles.append(WifiProfile()) }
-                continue
-            }
-            if pending.isEmpty { start = index + 1 }
-            pending += line
-            guard let equals = pending.firstIndex(of: "=") else { throw DNSError(tr("无法识别旧配置：\(line)", "Can't interpret the old configuration: \(line)")) }
-            let key = pending[..<equals].trimmingCharacters(in: .whitespaces)
-            var value = pending[pending.index(after: equals)...].trimmingCharacters(in: .whitespaces)
-            if value.hasPrefix("["), !value.hasSuffix("]") { continue }
-            pending = ""
-            if value.hasPrefix("[") { value = value.replacingOccurrences(of: ",\\s*\\]$", with: "]", options: .regularExpression) }
-            let invalid = DNSError(tr("旧配置第 \(start) 行的 \(key) 无效", "Invalid \(key) on line \(start) of the old configuration"))
-            guard let parsed = try? JSONSerialization.jsonObject(with: Data(value.utf8), options: .fragmentsAllowed) else { throw invalid }
-            // 类型不对时报错，不能悄悄丢掉内部域名规则。
-            func read<T>(_ type: T.Type) throws -> T {
-                let isFlag = value == "true" || value == "false"
-                guard let result = parsed as? T, isFlag == (type == Bool.self) else { throw invalid }
-                return result
-            }
-            if section == "[[wifi_profiles]]" {
-                let index = profiles.count - 1
-                switch key {
-                case "name": profiles[index].name = try read(String.self)
-                case "ssid": profiles[index].ssid = try read(String.self)
-                case "match_search_domain": profiles[index].searchDomain = try read(String.self)
-                case "system_domains": profiles[index].domains = try read([String].self)
-                case "dns_servers": profiles[index].dnsServers = try read([String].self)
-                default: break
-                }
-            } else if section == "[macos]" {
-                if key == "network_service" { networkService = try read(String.self) }
-                if key == "profile" { fixedProfile = try read(String.self) }
-            } else {
-                switch key {
-                case "upstreams": upstreams = try read([String].self)
-                case "ttl": minimumTTL = try read(Int.self)
-                case "cache_capacity": cacheCapacity = try read(Int.self)
-                case "sync_interval": syncInterval = try read(Int.self)
-                case "timeout": timeout = try read(Int.self)
-                case "cache_optimistic": optimistic = try read(Bool.self)
-                case "cache_optimistic_max_age": optimisticMaxAge = try read(Int.self)
-                case "cache_optimistic_answer_ttl": optimisticAnswerTTL = try read(Int.self)
-                case "cache_servfail_ttl": servfailTTL = try read(Int.self)
-                default: break
-                }
-            }
-        }
-        guard pending.isEmpty else { throw DNSError(tr("旧配置不完整：第 \(start) 行的列表没有结束", "The old configuration is incomplete: the list on line \(start) is never closed")) }
-        try validate()
     }
 }

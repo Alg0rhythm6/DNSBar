@@ -15,6 +15,17 @@ func withTimeout<T: Sendable>(_ seconds: Double, _ message: String, _ body: @esc
     }
 }
 
+/// 这台 Mac 现在没有可用的网络，查询没有发出去。
+struct NetworkUnavailable: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+
+    static func matches(_ error: Error) -> Bool {
+        if error is NetworkUnavailable { return true }
+        return [.notConnectedToInternet, .dataNotAllowed].contains((error as? URLError)?.code)
+    }
+}
+
 private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
         completionHandler(nil)
@@ -47,11 +58,14 @@ public final class Upstream: Sendable {
     }()
 
     public init(_ endpoint: String, timeout: Double) throws {
+        guard timeout.isFinite, timeout > 0, timeout < Double(UInt64.max) / 1e9 else {
+            throw DNSError(tr("上游超时无效", "Invalid upstream timeout"))
+        }
         self.endpoint = endpoint
         self.timeout = timeout
         if endpoint.hasPrefix("https://") {
             guard var parts = URLComponents(string: endpoint), let host = parts.host, !host.isEmpty,
-                  parts.user == nil, parts.password == nil, parts.fragment == nil else { throw DNSError(tr("DoH 地址无效：\(endpoint)", "Invalid DoH address: \(endpoint)")) }
+                  (1...65535).contains(parts.port ?? 443), parts.user == nil, parts.password == nil, parts.fragment == nil else { throw DNSError(tr("DoH 地址无效：\(endpoint)", "Invalid DoH address: \(endpoint)")) }
             // Google 的证书包含 8.8.8.8，直接连接 IP 可省去解析这个域名。
             if host == "dns.google" { parts.host = "8.8.8.8" }
             guard let url = parts.url else { throw DNSError(tr("DoH 地址无效：\(endpoint)", "Invalid DoH address: \(endpoint)")) }
@@ -127,6 +141,7 @@ public final class Upstream: Sendable {
 
     private static func matches(_ query: Message, _ response: Message) -> Bool {
         response.isResponse && response.id == query.id && response.opcode == query.opcode
+            && (response.truncated || response.hasValidAddresses)
             && response.questions.map(\.lowercased) == query.questions.map(\.lowercased)
     }
 
@@ -137,17 +152,33 @@ public final class Upstream: Sendable {
         request.httpBody = Data(query.encoded())
         request.setValue(type, forHTTPHeaderField: "Accept")
         request.setValue(type, forHTTPHeaderField: "Content-Type")
-        let (data, reply) = try await session.data(for: request)
+        let (bytes, reply) = try await session.bytes(for: request)
+        // 状态、类型或长度检查提前退出时，立即停止下载。
+        defer { bytes.task.cancel() }
         guard let reply = reply as? HTTPURLResponse, (200..<300).contains(reply.statusCode) else {
             throw DNSError(tr("DoH HTTP 状态 \((reply as? HTTPURLResponse)?.statusCode ?? 0)", "DoH HTTP status \((reply as? HTTPURLResponse)?.statusCode ?? 0)"))
         }
         guard reply.mimeType?.lowercased() == type else { throw DNSError(tr("DoH 响应类型不是 \(type)", "The DoH response type is not \(type)")) }
-        guard data.count <= 65_535 else { throw DNSError(tr("DoH 响应过大", "The DoH response is too large")) }
-        var message = try Message(Array(data))
+        let data = try await readBody(bytes, expectedLength: reply.expectedContentLength)
+        var message = try Message(data)
         if let age = reply.value(forHTTPHeaderField: "Age").flatMap(UInt32.init) {
             message.mapTTL { $0 > age ? $0 - age : 0 }
         }
         return message
+    }
+
+    /// 分块传输可能没有 Content-Length，解压后的大小也可能与声明值不同。
+    static func readBody<S: AsyncSequence>(_ bytes: S, expectedLength: Int64) async throws -> [UInt8] where S.Element == UInt8 {
+        let limit = Int(UInt16.max)
+        let tooLarge = DNSError(tr("DoH 响应过大", "The DoH response is too large"))
+        guard expectedLength <= limit else { throw tooLarge }
+        var data: [UInt8] = []
+        data.reserveCapacity(expectedLength > 0 ? Int(expectedLength) : 512)
+        for try await byte in bytes {
+            guard data.count < limit else { throw tooLarge }
+            data.append(byte)
+        }
+        return data
     }
 
     private static func stream(_ host: NWEndpoint.Host, _ port: NWEndpoint.Port, _ query: Message) async throws -> Message {
@@ -158,6 +189,7 @@ public final class Upstream: Sendable {
             defer { connection.cancel() }
             connection.start(queue: .global(qos: .userInitiated))
             var bytes = query.encoded()
+            guard bytes.count <= Int(UInt16.max) else { throw DNSError(tr("TCP 查询过大", "TCP query is too large")) }
             bytes = [UInt8(bytes.count >> 8), UInt8(bytes.count & 0xFF)] + bytes
             try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
                 connection.send(content: Data(bytes), completion: .contentProcessed { error in
@@ -211,16 +243,22 @@ public final class UpstreamPool: Sendable {
                 }
             }
             defer { group.cancelAll() }
-            var dnsError: Message?, failures: [String] = []
+            var dnsError: Message?, failures: [String] = [], offline = true
             while let result = try await group.next() {
                 switch result {
                 case .success(let reply) where reply.rcode == RCode.noError || reply.rcode == RCode.nxDomain: return reply
-                case .success(let reply): dnsError = dnsError ?? reply
-                case .failure(let error): failures.append(error.localizedDescription)
+                case .success(let reply):
+                    offline = false
+                    dnsError = dnsError ?? reply
+                case .failure(let error):
+                    if !NetworkUnavailable.matches(error) { offline = false }
+                    failures.append(error.localizedDescription)
                 }
             }
             if let dnsError { return dnsError }
-            throw DNSError(tr("所有上游查询失败：\(failures.joined(separator: "；"))", "All upstream queries failed: \(failures.joined(separator: "; "))"))
+            let text = tr("所有上游查询失败：\(failures.joined(separator: "；"))", "All upstream queries failed: \(failures.joined(separator: "; "))")
+            if offline { throw NetworkUnavailable(message: text) }
+            throw DNSError(text)
         }
     }
 }

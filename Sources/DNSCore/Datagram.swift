@@ -81,7 +81,11 @@ final class Datagram: @unchecked Sendable {
         waiter?.resume(with: result)
     }
 
-    private static func failure() -> DNSError { DNSError(tr("UDP 查询失败：\(String(cString: strerror(errno)))", "The UDP query failed: \(String(cString: strerror(errno)))")) }
+    private static func failure() -> Error {
+        let code = errno, reason = String(cString: strerror(code))
+        let text = tr("UDP 查询失败：\(reason)", "The UDP query failed: \(reason)")
+        return [ENETDOWN, ENETUNREACH, EHOSTUNREACH].contains(code) ? NetworkUnavailable(message: text) : DNSError(text)
+    }
 
     private static func open(_ host: NWEndpoint.Host, _ port: NWEndpoint.Port) throws -> Int32 {
         var storage = sockaddr_storage()

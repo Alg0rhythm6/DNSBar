@@ -1,5 +1,6 @@
 import Foundation
 import Localization
+import Network
 import Security
 import SystemConfiguration
 
@@ -159,11 +160,17 @@ public struct Takeover {
     let backend: DNSBackend
     public init(backup: URL, backend: DNSBackend) { self.backup = backup; self.backend = backend }
 
+    private static func isLoopback(_ server: String) -> Bool {
+        if let v4 = IPv4Address(server) { return v4.rawValue.first == 127 }
+        guard let v6 = IPv6Address(server) else { return false }
+        return v6.rawValue == IPv6Address.loopback.rawValue || v6.asIPv4?.rawValue.first == 127
+    }
+
     public func activate(_ service: String) throws {
         if isPending { try restore() }
         let id = try backend.serviceID(of: service)
         guard let current = try backend.read(id) else { throw TakeoverError(tr("找不到网络服务“\(service)”", "Can't find the network service “\(service)”")) }
-        guard !current.contains(where: { $0.hasPrefix("127.") || $0 == "::1" }) else {
+        guard !current.contains(where: Self.isLoopback) else {
             throw TakeoverError(tr("系统 DNS 已指向本机，但没有原设置的备份。请先在系统设置里恢复 Wi-Fi 的 DNS", "The system DNS already points to this Mac, but there is no backup of the original settings. Restore the Wi-Fi DNS in System Settings first"))
         }
         try FileManager.default.createDirectory(at: backup.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
@@ -220,11 +227,18 @@ public struct Takeover {
             try JSONEncoder().encode(DNSBackup(service: saved.service, servers: saved.servers, serviceID: id)).write(to: backup, options: .atomic)
         }
         // 备份仍在且原值已提交时，上次可能在应用之前中断。此时只重新应用。
-        if let current = try backend.read(id), current == Self.local || current == saved.servers {
-            let applied = try backend.write(id, saved.servers, expecting: current)
+        // 接管期间加了别的地址时，保留它们，只去掉接管写入的本机地址。
+        if let current = try backend.read(id), current.contains(Self.local[0]) || current == saved.servers {
+            let added = current.filter { $0 != Self.local[0] }
+            let target = current == saved.servers || added.isEmpty ? saved.servers : added
+            if target != saved.servers {
+                // 先记下新的目标，提交后中断也能重新应用。
+                try JSONEncoder().encode(DNSBackup(service: saved.service, servers: target, serviceID: id)).write(to: backup, options: .atomic)
+            }
+            let applied = try backend.write(id, target, expecting: current)
             let actual = try backend.read(id)
             // 冲突后不改第三方地址。若地址又变成本机或待应用的值，保留备份重试。
-            if applied ? actual != saved.servers : (actual == Self.local || actual == saved.servers) {
+            if applied ? actual != target : (actual?.contains(Self.local[0]) == true || actual == target) {
                 throw TakeoverError(tr("系统没有接受恢复的 DNS 设置，备份已保留", "The system didn't accept the restored DNS settings. The backup was kept"))
             }
         }

@@ -27,6 +27,7 @@ struct SettingsView: View {
                 Button(tr("保存", "Save")) { save() }.keyboardShortcut("s").buttonStyle(.borderedProminent).disabled(!changed)
             }.padding(12)
         }
+        .disabled(model.transitioning)
         .frame(width: 560, height: 500)
         .onAppear { if !changed { reset() } }
         // 窗口可能早于设置加载出现，也可能一直保留在后台。
@@ -93,8 +94,13 @@ struct SettingsView: View {
             } footer: {
                 note(tr("macOS 要求定位权限才能读取 Wi-Fi 名称。不允许时按搜索域识别网络。", "macOS requires location access to read the Wi-Fi name. Without it, networks are recognized by search domain."))
             }
+            Section {
+                LabeledContent(tr("版本", "Version"), value: Self.version).textSelection(.enabled)
+            }
         }.formStyle(.grouped)
     }
+
+    private static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
 
     private var cache: some View {
         Form {

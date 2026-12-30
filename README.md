@@ -12,7 +12,7 @@ DNSBar answers DNS queries on `127.0.0.1:53`, keeps the results in a local cache
 
 - **Fast upstreams**: queries all configured servers at once over DoH, UDP or TCP and uses the first valid answer.
 - **Persistent cache**: up to 1,000,000 entries, a configurable minimum TTL, optional use of expired entries while refreshing, and snapshots that survive restarts.
-- **Split DNS**: per-Wi-Fi profiles send internal domains to the network's own DNS. They are never sent to public servers.
+- **Split DNS**: the active profile sends internal domains to the network's DNS. A manually selected profile takes priority. For the same Wi-Fi name, a matching search domain takes precedence over a name-only rule. Ties follow profile order.
 - **Background refresh**: refreshes the domains you use often before they expire. All networks share the history of public domains; internal domains are kept separately and refreshed only on their own network.
 - **Wi-Fi login pages**: `captive.apple.com` always goes to the current network's DNS. "Pause 5 min" sends every query there when a login page doesn't open.
 - **Safe takeover**: the original DNS setting is saved before it is changed, and restored when you quit, turn it off, or the app crashes.
@@ -80,6 +80,11 @@ If `swift test` can't find the Testing module, point it at Xcode: `export DEVELO
 | `Sources/Localization` | `tr("中文", "English")`; every string has both languages |
 
 - Clients are given a TTL of at most 60 seconds. macOS has its own cache, and a long TTL there would delay the effect of clearing, refreshing or pausing. DNSBar itself keeps entries for the configured time.
+- When the minimum TTL extends a response that the upstream marked authenticated (AD), DNSBar removes the mark. Stale replies never carry AD.
+- Local names (`printer`, `*.local`, `*.lan`, `*.internal`, `*.home.arpa` and similar) and reverse lookups of private addresses go only to the current network's DNS and are never cached. Internal domains in a profile follow that profile.
+- Failures are not cached while the Mac has no network.
+- Removing a profile also deletes its cache and internal domain history.
+- If you add DNS addresses while DNSBar manages the system DNS, restoring removes only `127.0.0.1` and keeps the addresses you added.
 - If a network change interrupts a query routed to an internal DNS server, DNSBar retries only on another matching internal route. Without one, it returns `SERVFAIL`. New requests follow the current network's rules.
 - Shortening the failure cache lifetime also caps existing and restored `SERVFAIL` entries, measured from when they were first stored.
 - DNSBar keeps the original DNS settings in `/Library/Application Support/DNSBar/dns-backup.json` until restoration succeeds or another program changes the addresses. For older backups without a service ID, automatic recovery requires a service name that is unique across network locations. Otherwise DNSBar keeps the backup for manual verification.

@@ -151,16 +151,17 @@ struct Writer {
     /// 只压缩大小写完全相同的后缀，保留客户端的原始拼写。
     mutating func name(_ name: DNSName) {
         let wire = name.wire
-        var index = 0, whole = false
+        var index = 0, whole = false, recorded = false
         while wire[index] != 0 {
             let length = wire.count - index
             let known = recent.firstIndex { $0.length == length && matches(wire, index, at: $0.offset) }
             if !whole, let offset = known.map({ recent[$0].offset }) ?? (offsets.isEmpty ? nil : offsets[wire[index...]]) {
-                if canReference(offset, length: length) { u16(0xC000 | UInt16(offset)); return }
+                if canReference(offset, length: length, within: recorded ? Reader.maxJumps - 1 : Reader.maxJumps) { u16(0xC000 | UInt16(offset)); return }
                 // 引用链太长：把余下部分完整写一遍，之后都引用这一份，不会反复展开。
                 whole = true
             }
             if bytes.count < 0x4000 {
+                recorded = true
                 if let known { recent[known].offset = bytes.count }
                 else if recent.count < Self.recentLimit { recent.append((bytes.count, length)) }
                 else { offsets[wire[index...]] = bytes.count }
@@ -172,16 +173,41 @@ struct Writer {
         bytes.append(0)
     }
 
-    /// 每个指针目标至少包含一个标签，短后缀不可能超过解码器的跳转上限。
-    /// 长链达到上限时返回 false，由调用方把余下部分完整写一遍。
-    private func canReference(_ offset: Int, length: Int) -> Bool {
-        if length <= Reader.maxJumps * 2 + 1 { return true }
+    /// 写入长度和内容。只有 RFC 1035 的这些类型允许压缩内容里的域名（RFC 3597 第 4 节），其余原样写出。
+    mutating func data(of record: Record) {
+        let start = bytes.count
+        u16(UInt16(clamping: record.data.count))
+        let layout: (prefix: Int, names: Int, suffix: Int)
+        switch record.type {
+        case RRType.ns, RRType.cname, RRType.ptr: layout = (0, 1, 0)
+        case RRType.mx: layout = (2, 1, 0)
+        case RRType.soa: layout = (0, 2, 20)
+        default: bytes += record.data; return
+        }
+        var reader = Reader(bytes: record.data, offset: layout.prefix)
+        let names = (0..<layout.names).compactMap { _ in try? reader.name() }
+        // 内容不符合格式时不改动。
+        guard names.count == layout.names, layout.prefix + names.reduce(0, { $0 + $1.wire.count }) + layout.suffix == record.data.count else {
+            bytes += record.data
+            return
+        }
+        bytes += record.data.prefix(layout.prefix)
+        names.forEach { name($0) }
+        bytes += record.data.suffix(layout.suffix)
+        let length = bytes.count - start - 2
+        bytes[start] = UInt8(length >> 8); bytes[start + 1] = UInt8(length & 0xFF)
+    }
+
+    /// 引用 offset 处的域名时，跳转次数是否在 limit 以内。每个指针目标至少包含一个标签，短后缀不可能超过。
+    /// 记下了位置的域名要留出一次跳转，这样之后总能直接引用它，超过 16 KB、不能再记录新位置时也一样。
+    private func canReference(_ offset: Int, length: Int, within limit: Int) -> Bool {
+        if length <= limit * 2 + 1 { return true }
         var position = offset, jumps = 1
         while bytes[position] != 0 {
             let size = Int(bytes[position])
             if size & 0xC0 == 0xC0 {
                 jumps += 1
-                guard jumps <= Reader.maxJumps else { return false }
+                guard jumps <= limit else { return false }
                 position = (size & 0x3F) << 8 | Int(bytes[position + 1])
             } else {
                 position += size + 1
@@ -212,6 +238,19 @@ public struct Message: Hashable, Sendable {
     public var authorities: [Record] = []
     public var additionals: [Record] = []
     public var edns: EDNS?
+
+    /// 在接受上游回答和恢复快照时校验 IN 地址记录，避免把无效地址当作成功回答。
+    var hasValidAddresses: Bool {
+        func valid(_ record: Record) -> Bool {
+            guard record.klass == 1 else { return true }
+            switch record.type {
+            case RRType.a: return record.data.count == 4
+            case RRType.aaaa: return record.data.count == 16
+            default: return true
+            }
+        }
+        return answers.allSatisfy(valid) && authorities.allSatisfy(valid) && additionals.allSatisfy(valid)
+    }
 
     public init() {}
     public static func query(_ name: DNSName, type: UInt16) -> Message {
@@ -306,8 +345,7 @@ public struct Message: Hashable, Sendable {
             writer.u16(record.type)
             writer.u16(record.klass)
             writer.u32(record.ttl)
-            writer.u16(UInt16(clamping: record.data.count))
-            writer.bytes += record.data
+            writer.data(of: record)
         }
         if let edns {
             writer.bytes.append(0)

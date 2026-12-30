@@ -19,8 +19,6 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
     @Published private(set) var localRunning = false
     @Published var problem: String? { didSet { if let problem { NSLog("问题：\(problem)") } } }
     @Published var notice: String?
-    /// 53 端口被其他程序占用，界面据此给出处理办法。
-    @Published private(set) var portBusy = false
     @Published var language: Language {
         didSet {
             Language.current = language
@@ -32,7 +30,24 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     static let directory = URL.applicationSupportDirectory.appendingPathComponent("DNSBar")
     private static let configURL = directory.appendingPathComponent("config.json")
-    private static let rustConfigURL = URL(fileURLWithPath: "/Library/Application Support/rust-dns/config.toml")
+
+    // 主线程上的异步操作也会在 await 处交错。退出须等当前切换完成后再恢复 DNS。
+    @Published private(set) var transitioning = false
+    private var shuttingDown = false
+    private var waitForTransition: [CheckedContinuation<Void, Never>] = []
+
+    private func beginTransition() -> Bool {
+        guard !transitioning, !shuttingDown else { return false }
+        transitioning = true
+        return true
+    }
+
+    private func endTransition() {
+        transitioning = false
+        let waiting = waitForTransition
+        waitForTransition.removeAll()
+        for continuation in waiting { continuation.resume() }
+    }
 
     private var resolver: Resolver?
     private var localServer: DNSServer?, systemServer: DNSServer?
@@ -70,7 +85,7 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
         loadConfig()
         network = readNetwork()
         do {
-            let resolver = Resolver(config: config, router: try Router(config: config, network: network), store: SnapshotStore(directory: Self.directory)) {
+            let resolver = Resolver(config: config, router: try Router(config: config, network: network), store: SnapshotStore(directory: Self.directory), removesDeletedProfiles: configLoaded) {
                 try? UpstreamPool.system(NetworkReader.dhcpServers(service: $0.networkService), timeout: Double($0.timeout))
             }
             self.resolver = resolver
@@ -86,7 +101,11 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
         restartSaving()
         startPrefetching()
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.startPrefetching() }
+            Task { @MainActor in
+                await self?.refreshNetwork()
+                await self?.checkSystemDNS()
+                self?.startPrefetching()
+            }
         }
         Task { await refreshUsage() }
         if config.manageDNS { Task { await enableTakeover() } }
@@ -94,30 +113,32 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     /// 先恢复系统 DNS，再停止监听并保存缓存。恢复失败时返回 false 并继续提供解析，避免断网。
     func shutdown(force: Bool = false) async -> Bool {
+        shuttingDown = true
+        if transitioning { await withCheckedContinuation { waitForTransition.append($0) } }
         recovery.cancel()
         do { try await helper.restore() } catch {
             problem = tr("未能恢复系统 DNS：\(error.localizedDescription)", "Couldn't restore the system DNS: \(error.localizedDescription)")
             if !force {
+                shuttingDown = false
                 recoverIfLost()
                 return false
             }
         }
         saveTask?.cancel(); prefetchTask?.cancel()
         systemServer?.stop(); localServer?.stop()
-        do { try await resolver?.save() } catch { NSLog("保存缓存失败：\(error.localizedDescription)") }
+        do { try await resolver?.save() } catch { NSLog("%@", error.localizedDescription) }
         return true
     }
 
+    /// 设置是从文件正常读出的，可以据此判断哪些配置已经删除。
+    private var configLoaded = false
     private func loadConfig() {
         let files = FileManager.default
         do {
             if files.fileExists(atPath: Self.configURL.path) {
                 config = try Config.load(Self.configURL)
+                configLoaded = true
             } else {
-                if let text = try? String(contentsOf: Self.rustConfigURL, encoding: .utf8) {
-                    config = try Config(rustTOML: text)
-                    notice = tr("已导入 Rust 版的设置", "Imported settings from the Rust version")
-                }
                 try config.save(Self.configURL)
             }
         } catch {
@@ -153,7 +174,7 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
         saveTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(interval)) } catch { return }
-                do { try await self?.resolver?.save() } catch { self?.problem = tr("保存缓存失败：\(error.localizedDescription)", "Couldn't save the cache: \(error.localizedDescription)") }
+                do { try await self?.resolver?.save() } catch { self?.problem = error.localizedDescription }
             }
         }
     }
@@ -161,6 +182,7 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
     /// 等网络稳定后先检查一次，之后每分钟一次；切换网络、唤醒和接管后重新开始。
     /// 低电量模式下，或没有在提供解析时不刷新。
     private func startPrefetching() {
+        guard !shuttingDown else { return }
         prefetchTask?.cancel()
         prefetchTask = Task { [weak self] in
             var delay = 5
@@ -177,14 +199,15 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     /// 设置无效或无法离开原来的网络服务时抛出错误，一切保持原样；返回值是已保存但没能生效的部分。
     func apply(_ next: Config) async throws -> String? {
+        guard beginTransition() else {
+            throw DNSError(tr("正在更改设置，请稍后再保存", "Settings are changing. Try saving again in a moment."))
+        }
+        defer { endTransition() }
         var next = next
         next.manageDNS = config.manageDNS
         try next.validate()
         let previous = config, changesService = previous.networkService != next.networkService
         let movesTakeover = changesService && takeover == .on
-        if changesService, takeover == .working {
-            throw DNSError(tr("正在切换系统 DNS，请稍后再保存", "The system DNS is being switched. Save again in a moment"))
-        }
         // 先恢复旧服务的 DNS，失败就不更换。
         if movesTakeover { try await stopTakeover() }
         let router: Router, target: NetworkContext
@@ -194,7 +217,7 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
             router = try Router(config: next, network: target)
             try next.save(Self.configURL)
         } catch {
-            if movesTakeover { await enableTakeover() }
+            if movesTakeover { await startTakeover() }
             throw error
         }
         var failure: String?
@@ -206,7 +229,7 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
         if changesService {
             startPrefetching()
             if movesTakeover {
-                await enableTakeover()
+                await startTakeover()
                 if takeover != .on { failure = problem }
             }
         }
@@ -234,9 +257,12 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     private func refreshNetwork() async {
         let next = readNetwork()
-        guard next != network else { return }
-        network = next
-        do { await resolver?.update(config: config, router: try Router(config: config, network: next)) } catch { problem = error.localizedDescription }
+        guard !shuttingDown, next != network else { return }
+        do {
+            let router = try Router(config: config, network: next)
+            network = next
+            await resolver?.update(config: config, router: router)
+        } catch { problem = error.localizedDescription; return }
         startPrefetching()
         await refreshUsage()
     }
@@ -247,7 +273,8 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
         guard changed() else { return }
         // 辅助程序重新接管时会短暂改回原设置，过一会儿再确认。
         try? await Task.sleep(for: .seconds(2))
-        guard changed() else { return }
+        guard changed(), beginTransition() else { return }
+        defer { endTransition() }
         do {
             try await stopTakeover()
             // 下次启动也不再自动接管，否则会盖掉刚才的修改。
@@ -274,14 +301,20 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
     // MARK: 接管系统 DNS
 
     func enableTakeover() async {
+        guard beginTransition() else { return }
+        defer { endTransition() }
+        await startTakeover()
+    }
+
+    private func startTakeover() async {
+        guard !shuttingDown else { return }
         guard takeover == .off || takeover == .needsApproval, let resolver else { return }
         takeover = .working
         problem = nil
         do {
             try config.checkUpstreams(listening: [53])
             // 先查端口，避免用户批准之后才发现无法接管。
-            portBusy = DNSServer.isListening(port: 53)
-            guard !portBusy else { throw DNSError(tr("尚未接管：127.0.0.1:53 已被其他程序占用", "Not enabled: 127.0.0.1:53 is in use by another program")) }
+            guard !DNSServer.isListening(port: 53) else { throw DNSError(tr("尚未接管：127.0.0.1:53 已被其他程序占用。请先停止占用端口的服务，再重试。", "Another program is using 127.0.0.1:53. Stop that service and try again.")) }
             try helper.register()
             guard helper.status == .enabled else {
                 takeover = .needsApproval
@@ -320,7 +353,8 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     func disableTakeover() async {
-        guard takeover != .working else { return }
+        guard beginTransition() else { return }
+        defer { endTransition() }
         do {
             try await stopTakeover()
             setManageDNS(false)
@@ -364,7 +398,7 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     /// 系统 DNS 可能仍指向本机，所以保留监听，由 recovery 重新取得接管。
     private func helperLost() {
-        guard takeover == .on, !recovery.isRunning else { return }
+        guard !shuttingDown, takeover == .on, !recovery.isRunning else { return }
         problem = Self.lostMessage
         recovery.start()
     }
@@ -372,7 +406,7 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
     private func recoverIfLost() { if !helper.isConnected { helperLost() } }
 
     private func recovered(_ outcome: LeaseRecovery.Outcome) {
-        guard takeover == .on else { return }
+        guard !shuttingDown, takeover == .on else { return }
         switch outcome {
         case .regained:
             if problem == Self.lostMessage { problem = nil }

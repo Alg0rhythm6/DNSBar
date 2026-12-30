@@ -68,7 +68,16 @@ final class SharedCache: @unchecked Sendable {
         let now = Date()
         eachChunk { cache, range in cache.limitFailureTTL(seconds, now: now, in: range) }
     }
-    func removeAll(where shouldRemove: (CacheEntry) -> Bool) {
-        eachChunk { cache, range in cache.removeAll(in: range, where: shouldRemove) }
+    func matching(_ name: DNSName) -> [(key: CacheKey, value: CacheEntry)] {
+        var matches: [(key: CacheKey, value: CacheEntry)] = []
+        eachChunk { cache, range in matches += cache.matching(name, in: range) }
+        return matches
+    }
+
+    /// 菜单刷新只需计数，避免复制整份缓存。
+    func pruneAndCount(now: Date, keepStale: (CacheEntry) -> Bool) -> (fresh: Int, stale: Int) {
+        var fresh = 0
+        eachChunk { cache, range in fresh += cache.pruneAndCount(in: range, now: now, keepStale: keepStale) }
+        return (fresh, update { $0.count } - fresh)
     }
 }

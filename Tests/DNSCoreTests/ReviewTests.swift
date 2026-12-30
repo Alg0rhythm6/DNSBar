@@ -94,9 +94,6 @@ import Testing
         #expect(try Message(answer).truncated)
         #expect(answer.count <= 512)
     }
-    @Test func incompleteConfig() throws {
-        #expect(throws: (any Error).self) { try Config(rustTOML:"[[wifi_profiles]]\nname = \"test\"\nssid = \"lab\"\nsystem_domains = [\"campus.example\",") }
-    }
 }
 
 extension ReviewTests {
@@ -206,11 +203,6 @@ extension ReviewTests {
         for address in ["udp://0.0.0.0:1053", "tcp://[::ffff:127.0.0.1]:1053"] {
             c = Config(); c.localPortEnabled = true; c.localPort = 1053; c.upstreams = [address]
             #expect(throws: DNSError.self) { try c.validate() }
-        }
-    }
-    @Test func wrongTypesInOldConfigurationAreRejected() {
-        for text in ["[[wifi_profiles]]\nname = \"a\"\nssid = \"b\"\nsystem_domains = \"campus.example\"", "ttl = \"60\"", "ttl = true", "cache_optimistic = 1"] {
-            #expect(throws: DNSError.self) { try Config(rustTOML: text) }
         }
     }
     @Test func aliasesCountOnlyWhenTheyReachTheRequestedRecord() throws {

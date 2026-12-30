@@ -80,6 +80,11 @@ public enum NetworkReader {
 
 /// 网络变化通知，短时间内的多次变化合并为一次。
 public final class NetworkWatcher {
+    // 动态存储可能仍有回调在排队。由它持有弱引用容器，避免回调访问已释放的监听器。
+    private final class Callback {
+        weak var watcher: NetworkWatcher?
+    }
+
     private var store: SCDynamicStore?
     private let queue = DispatchQueue(label: "dnsbar.network")
     private var pending: DispatchWorkItem?
@@ -87,10 +92,23 @@ public final class NetworkWatcher {
 
     public init(handler: @escaping @Sendable () -> Void) {
         self.handler = handler
-        var context = SCDynamicStoreContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
-        store = SCDynamicStoreCreate(nil, "DNSBar" as CFString, { _, _, info in
-            Unmanaged<NetworkWatcher>.fromOpaque(info!).takeUnretainedValue().changed()
-        }, &context)
+        let callback = Callback()
+        callback.watcher = self
+        var context = SCDynamicStoreContext(
+            version: 0, info: Unmanaged.passUnretained(callback).toOpaque(),
+            retain: { info in
+                _ = Unmanaged<Callback>.fromOpaque(info).retain()
+                return info
+            },
+            release: { info in
+                Unmanaged<Callback>.fromOpaque(info).release()
+            }, copyDescription: nil)
+        store = withExtendedLifetime(callback) {
+            SCDynamicStoreCreate(nil, "DNSBar" as CFString, { _, _, info in
+                guard let info else { return }
+                Unmanaged<Callback>.fromOpaque(info).takeUnretainedValue().watcher?.changed()
+            }, &context)
+        }
         guard let store else { return }
         let patterns = ["State:/Network/Service/.*/(IPv4|DNS|DHCP)", "Setup:/Network/Service/.*/DNS", "State:/Network/Interface/.*/AirPort", "State:/Network/Global/IPv4"]
         SCDynamicStoreSetNotificationKeys(store, nil, patterns as CFArray)
@@ -99,7 +117,7 @@ public final class NetworkWatcher {
 
     private func changed() {
         pending?.cancel()
-        let item = DispatchWorkItem(block: handler)
+        let item = DispatchWorkItem { [weak self] in self?.handler() }
         pending = item
         queue.asyncAfter(deadline: .now() + 0.5, execute: item)
     }

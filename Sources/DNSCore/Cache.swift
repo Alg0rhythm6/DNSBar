@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct CacheKey: Hashable, Sendable {
@@ -33,12 +34,16 @@ public struct CacheEntry: Sendable {
     public init(_ source: Message, minimumTTL: UInt32, errorTTL: UInt32 = 0, isExact: Bool = false, now: Date = Date()) {
         var message = source, ttl: UInt32 = 0
         message.id = 0
+        let positive = Self.isPositive(message)
         if message.truncated {
             ttl = 0
-        } else if Self.isPositive(message) {
+        } else if positive {
             // 不延长签名相关数据的有效期。
             let floor = isExact || message.dnssecOK || RRType.dnssec.contains(message.questions.first?.type ?? 0) ? 0 : minimumTTL
-            message.mapTTL { max($0, floor) }
+            var extended = false
+            message.mapTTL { if $0 < floor { extended = true }; return max($0, floor) }
+            // 验证结果只在原来的有效期内成立，延长后不再声称已验证。
+            if extended { message.authenticData = false }
             // 最早一条记录到期时整份响应失效。
             ttl = (message.answers + message.authorities + message.additionals).map(\.ttl).min() ?? 0
         } else if message.rcode == RCode.noError || message.rcode == RCode.nxDomain {
@@ -50,20 +55,34 @@ public struct CacheEntry: Sendable {
         } else if message.rcode == RCode.servFail {
             ttl = min(errorTTL, 30)
         }
-        self.init(message: message, storedAt: now, expiresAt: now.addingTimeInterval(Double(ttl)), isExact: isExact)
+        self.message = message
+        self.storedAt = now
+        self.expiresAt = now.addingTimeInterval(Double(ttl))
+        self.isExact = isExact
+        self.isPositive = positive
     }
 
     /// 沿别名找到了所查询的记录才算有结果；只有别名属于否定回答（RFC 2308 第 2.2 节）。
     static func isPositive(_ message: Message) -> Bool {
         guard message.rcode == RCode.noError, let question = message.questions.first else { return false }
-        let records = message.answers.filter { question.klass == 255 || $0.klass == question.klass }
-        if question.type == 255 { return !records.isEmpty }
-        var name = question.name.lowercased
-        for _ in 0...records.count {
-            let owned = records.filter { $0.name.lowercased == name }
-            if owned.contains(where: { $0.type == question.type }) { return true }
-            guard let alias = owned.first(where: { $0.type == RRType.cname }), alias.data.count <= 255 else { return false }
-            name = DNSName(wire: alias.data).lowercased
+        let owner = question.name.lowercased
+        var aliases: [DNSName: DNSName] = [:]
+        var targets: Set<DNSName> = []
+        for record in message.answers where question.klass == 255 || record.klass == question.klass {
+            if question.type == 255 { return true }
+            let name = record.name.lowercased
+            if record.type == question.type {
+                if name == owner { return true }
+                targets.insert(name)
+            } else if record.type == RRType.cname, aliases[name] == nil, record.data.count <= 255 {
+                aliases[name] = DNSName(wire: record.data).lowercased
+            }
+        }
+        // 每条别名只走一次，遇到循环也会停止。
+        var name = owner
+        while let next = aliases.removeValue(forKey: name) {
+            if targets.contains(next) { return true }
+            name = next
         }
         return false
     }
@@ -103,7 +122,9 @@ public struct CacheEntry: Sendable {
         reply.recursionAvailable = true
         reply.recursionDesired = query.recursionDesired
         reply.checkingDisabled = query.checkingDisabled
-        reply.authenticData = staleTTL == nil && message.authenticData && (query.authenticData || query.dnssecOK)
+        reply.authenticData = staleTTL == nil && isFresh(now) && message.authenticData
+            && (message.rcode == RCode.noError || message.rcode == RCode.nxDomain)
+            && (query.authenticData || query.dnssecOK)
         reply.questions = query.questions
         reply.edns = query.edns.map { _ in
             var edns = EDNS(dnssecOK: query.dnssecOK)
@@ -120,7 +141,7 @@ public struct CacheEntry: Sendable {
         }
         let elapsed = UInt32(clamping: Int(max(0, now.timeIntervalSince(storedAt))))
         // 否定回答按 SOA 里更短的时间缓存，客户端看到的 TTL 也不能超过这里剩余的时间。
-        let limit = isPositive ? UInt32.max : UInt32(clamping: Int(max(0, expiresAt.timeIntervalSince(now)).rounded()))
+        let limit = isPositive || !isConclusive ? UInt32.max : UInt32(clamping: Int(max(0, expiresAt.timeIntervalSince(now)).rounded()))
         reply.mapTTL { staleTTL ?? min(limit, $0 > elapsed ? $0 - elapsed : 0) }
         return reply
     }
@@ -130,17 +151,17 @@ public struct CacheEntry: Sendable {
 struct SnapshotPolicy: Sendable {
     let capacity: Int
     let failureTTL: Int
-    let bootstrap: Set<DNSName>
+    private let router: Router
 
     init(_ router: Router, _ config: Config) {
         capacity = config.cacheCapacity
         failureTTL = config.servfailTTL
-        bootstrap = Set(router.bootstrap.keys)
+        self.router = router
     }
 
     func restore(_ entry: CacheEntry, now: Date) -> CacheEntry? {
         guard entry.isFresh(now), let name = entry.message.questions.first?.name,
-              !Router.isCaptivePortal(name), !bootstrap.contains(name.lowercased) else { return nil }
+              !Router.isCaptivePortal(name), router.bootstrap[name.lowercased] == nil, !router.isLocalNetwork(name) else { return nil }
         return entry.limitingFailureTTL(failureTTL, now: now)
     }
 }
@@ -203,8 +224,15 @@ actor SnapshotDisk {
     }
     /// 删除所有网络的使用历史；在此之前排队的保存不会再把它写回来。
     func removeAllHistory(order: Int) throws {
-        historyWritten = max(historyWritten, order)
+        guard order > historyWritten else { return }
+        historyWritten = order
         try store.removeAllHistory()
+    }
+    /// 删除这些配置的缓存和内部域名历史；在此之前排队的保存不会再把它们写回来。
+    func removeProfiles(_ groups: Set<String>, order: Int) throws {
+        for group in groups { written[group] = max(written[group] ?? 0, order) }
+        historyWritten = max(historyWritten, order)
+        try store.removeProfiles { groups.contains($0) }
     }
     /// 离开一个缓存组时写完，之后再读回这一组不会读到旧内容。
     func leave(group: String, snapshot: Snapshot, order: Int) {
@@ -222,7 +250,7 @@ actor SnapshotDisk {
 public struct SnapshotStore: Sendable {
     struct Item: Codable { let stored: Date; let expires: Date; let message: Data }
     /// 第 1 版把部分只有别名的回答当成了有结果，读取时丢弃这些记录。
-    struct File: Codable { var version = 2; let identity: String; let items: [Item] }
+    struct File: Codable { var version = 3; let identity: String; let items: [Item] }
 
     public let directory: URL
     /// 测试用：切换缓存组时，读取快照之前先等它完成。
@@ -240,26 +268,98 @@ public struct SnapshotStore: Sendable {
         try write(File(identity: identity, items: items), to: url(group))
     }
 
+    private static let temporaryPrefix = ".dnsbar-"
+    /// 写到一半时断电或崩溃，会留下含有域名的临时文件。启动时还没有开始写入，剩下的都是上次的。
+    func removeTemporaryFiles() {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for file in files where file.lastPathComponent.hasPrefix(Self.temporaryPrefix)
+            && UUID(uuidString: String(file.lastPathComponent.dropFirst(Self.temporaryPrefix.count))) != nil && isRegular(file) {
+            do { try removeFile(file) } catch { log.error("删除临时文件失败：\(error.localizedDescription)") }
+        }
+    }
+    private func isRegular(_ file: URL) -> Bool { (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+
+    /// 删除符合条件的配置留下的缓存和内部域名历史。条件的参数是 `WifiProfile.cacheGroup`。
+    func removeProfiles(where matches: (String) -> Bool) throws {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return }
+        var failure: Error?
+        for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) {
+            guard let owner = profileGroup(file), matches(owner), isRegular(file) else { continue }
+            do { try removeFile(file) } catch { failure = error }
+        }
+        if let failure { throw failure }
+    }
+    /// 文件属于哪个配置；名称不完全符合本程序规则的返回 nil。
+    private func profileGroup(_ file: URL) -> String? {
+        let name = file.lastPathComponent
+        for (prefix, inner) in [("cache", ""), ("history", Self.internalPrefix)] where name.hasPrefix(prefix + "-") && name.hasSuffix(".plist") {
+            guard let group = String(name.dropFirst(prefix.count + 1).dropLast(6)).removingPercentEncoding,
+                  group.hasPrefix(inner + "id:"), url(group, prefix: prefix).lastPathComponent == name else { return nil }
+            let rest = group.dropFirst(inner.count + 3), id = String(rest.prefix(36)), tail = rest.dropFirst(36)
+            guard UUID(uuidString: id) != nil, tail.isEmpty || !inner.isEmpty && tail.hasPrefix(":") else { return nil }
+            return "id:" + id
+        }
+        return nil
+    }
+
     func write(_ value: some Encodable, to target: URL) throws {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try encoder.encode(value).write(to: target, options: .atomic)
-        // 缓存会暴露访问过的域名，只允许本人读取。
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+        // 在同一目录创建仅本人可读写的临时文件，写完再原子替换。
+        let data = try encoder.encode(value)
+        let temp = directory.appendingPathComponent(Self.temporaryPrefix + UUID().uuidString)
+        let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { unlink(temp.path) }
+        try handle.write(contentsOf: data)
+        try handle.close()
+        guard rename(temp.path, target.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
+    /// 只删除文件，路径即使在检查后变成目录也不能递归删除。
+    func removeFile(_ file: URL) throws {
+        if unlink(file.path) != 0, errno != ENOENT {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     func load(group: String, identity: String) throws -> [CacheEntry] {
         let source = url(group)
         guard FileManager.default.fileExists(atPath: source.path) else { return [] }
         let file = try PropertyListDecoder().decode(File.self, from: Data(contentsOf: source))
-        guard file.version == 1 || file.version == 2, file.identity == identity else { return [] }
+        guard (1...3).contains(file.version), file.identity == identity else { return [] }
         let now = Date()
         return file.items.compactMap { item in
-            guard item.expires > now, item.stored <= now, let message = try? Message(Array(item.message)), message.questions.count == 1 else { return nil }
+            guard item.expires > now, item.stored <= now,
+                  item.expires.timeIntervalSince(item.stored) <= Double(UInt32.max),
+                  var message = try? Message(Array(item.message)), message.isResponse, message.opcode == 0,
+                  !message.truncated, message.questions.count == 1, message.hasValidAddresses,
+                  [RCode.noError, RCode.nxDomain, RCode.servFail].contains(message.rcode) else { return nil }
+            // 旧快照可能延长过已验证的回答，不知道原来的期限，去掉标记后继续使用。
+            if file.version < 3 { message.authenticData = false }
             let entry = CacheEntry(message: message, storedAt: item.stored, expiresAt: item.expires)
             return file.version == 1 && !entry.isPositive && !message.answers.isEmpty ? nil : entry
         }
+    }
+
+    /// 旧版本按配置名称保存缓存，改名后清空不到。直接删除，重新缓存。
+    /// 只删除能确认是本程序写的快照；文件夹、链接和无法识别的文件都不动。
+    func removeNamedCaches() {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        for file in files where isNamedCache(file) {
+            do { try removeFile(file) } catch { log.error("删除旧的缓存文件失败：\(error.localizedDescription)") }
+        }
+    }
+
+    private func isNamedCache(_ file: URL) -> Bool {
+        let name = file.lastPathComponent
+        guard name.hasPrefix("cache-"), name.hasSuffix(".plist"), let group = String(name.dropFirst(6).dropLast(6)).removingPercentEncoding,
+              group.hasPrefix("profile:"), url(group).lastPathComponent == name,
+              (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+              let data = try? Data(contentsOf: file), let content = try? PropertyListDecoder().decode(File.self, from: data) else { return false }
+        return (1...3).contains(content.version)
     }
 
     public func fileBytes(group: String) -> Int {

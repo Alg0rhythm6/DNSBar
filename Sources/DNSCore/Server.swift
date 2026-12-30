@@ -19,20 +19,48 @@ public final class DNSServer: @unchecked Sendable {
 
     /// 接管两个描述符的所有权。
     public init(udp: Int32, tcp: Int32, resolver: Resolver) throws {
+        func checkedPort(_ descriptor: Int32, _ type: Int32) throws -> UInt16 {
+            var address = sockaddr_in(), size = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let result = withUnsafeMutablePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(descriptor, $0, &size) }
+            }
+            func option(_ key: Int32) -> Int32? {
+                var value: Int32 = 0, length = socklen_t(MemoryLayout<Int32>.size)
+                return getsockopt(descriptor, SOL_SOCKET, key, &value, &length) == 0 ? value : nil
+            }
+            let flags = fcntl(descriptor, F_GETFL)
+            guard result == 0, address.sin_family == AF_INET, address.sin_port != 0,
+                  address.sin_addr.s_addr == inet_addr("127.0.0.1"), option(SO_TYPE) == type,
+                  type != SOCK_STREAM || listen(descriptor, 64) == 0,
+                  flags >= 0, fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0,
+                  fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else {
+                throw DNSError(tr("监听端口无效", "Invalid listening port"))
+            }
+            return UInt16(bigEndian: address.sin_port)
+        }
+        do {
+            let port = try checkedPort(udp, SOCK_DGRAM)
+            guard try checkedPort(tcp, SOCK_STREAM) == port else {
+                throw DNSError(tr("UDP 与 TCP 端口不一致", "UDP and TCP ports don't match"))
+            }
+            self.port = port
+        } catch {
+            close(udp)
+            if tcp != udp { close(tcp) }
+            throw error
+        }
         self.udp = udp; self.tcp = tcp; self.resolver = resolver
-        var address = sockaddr_in(), size = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let result = withUnsafeMutablePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(udp, $0, &size) }
-        }
-        port = UInt16(bigEndian: address.sin_port)
-        guard result == 0, address.sin_addr.s_addr == inet_addr("127.0.0.1") else {
-            close(udp); close(tcp)
-            throw DNSError(tr("监听端口无效", "Invalid listening port"))
-        }
-        for descriptor in [udp, tcp] {
-            _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
-            _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
-        }
+    }
+
+    // 最后一个引用可能由监听队列释放，不能在这里同步派发回同一队列。
+    deinit {
+        if !stopped { closeListeners() }
+    }
+
+    private func closeListeners() {
+        if let udpSource, let tcpSource { udpSource.cancel(); tcpSource.cancel() }
+        else { close(udp); close(tcp) }
+        udpSource = nil; tcpSource = nil
     }
 
     /// port 为 0 时由系统分配，供测试使用。
@@ -91,6 +119,13 @@ public final class DNSServer: @unchecked Sendable {
     }
 
     public func start() {
+        queue.sync {
+            guard !stopped, udpSource == nil else { return }
+            startListeners()
+        }
+    }
+
+    private func startListeners() {
         let udpSource = DispatchSource.makeReadSource(fileDescriptor: udp, queue: queue)
         let tcpSource = DispatchSource.makeReadSource(fileDescriptor: tcp, queue: queue)
         udpSource.setEventHandler { [weak self] in self?.receiveDatagrams() }
@@ -113,8 +148,7 @@ public final class DNSServer: @unchecked Sendable {
                 return true
             }
             guard first else { return }
-            if let udpSource, let tcpSource { udpSource.cancel(); tcpSource.cancel() } else { close(udp); close(tcp) }
-            udpSource = nil; tcpSource = nil
+            closeListeners()
         }
     }
 
@@ -167,7 +201,7 @@ public final class DNSServer: @unchecked Sendable {
     }
 
     private func acceptClients() {
-        while true {
+        for _ in 0..<64 {
             let client = accept(tcp, nil, nil)
             guard client >= 0 else { return }
             guard lock.withLock({ !stopped && clients.count < 64 && clients.insert(client).inserted }) else { close(client); continue }

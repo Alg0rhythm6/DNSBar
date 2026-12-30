@@ -324,15 +324,25 @@ func resolver(_ upstream: FakeUpstream, _ change: (inout Config) -> Void = { _ i
     }
     @Test func clearingDiscardsQueriesAlreadyInFlight() async throws {
         for clearsAll in [false, true] {
-            let upstream = try FakeUpstream(delay: 0.3) { query, _ in reply(query) }
+            // 由测试决定何时回答，不依赖时间。
+            let gates = [DispatchSemaphore(value: 0), DispatchSemaphore(value: 0)], asked = OSAllocatedUnfairLock(initialState: 0)
+            defer { gates.forEach { $0.signal() } }
+            let upstream = try FakeUpstream { query, _ in
+                let index = asked.withLock { count in defer { count += 1 }; return count }
+                if index < 2 { gates[index].wait() }
+                return reply(query)
+            }
             let resolver = try resolver(upstream), query = try question("Example.org")
             async let old = resolver.answer(query)
-            try await Task.sleep(for: .seconds(0.1))
+            for _ in 0..<400 where asked.withLock({ $0 }) < 1 { try await Task.sleep(for: .milliseconds(2)) }
             _ = clearsAll ? try await resolver.flushAll() : try await resolver.flush("example.org")
             // 清除后的查询不能并入旧请求。
             async let new = resolver.answer(query)
+            for _ in 0..<400 where asked.withLock({ $0 }) < 2 { try await Task.sleep(for: .milliseconds(2)) }
+            gates[0].signal()
             #expect(await old.answers.count == 1)
             #expect(await resolver.usage().fresh == 0)
+            gates[1].signal()
             #expect(await new.answers.count == 1)
             #expect(await resolver.usage().fresh == 1)
             #expect(upstream.queries.count == 2)
@@ -380,7 +390,7 @@ func resolver(_ upstream: FakeUpstream, _ change: (inout Config) -> Void = { _ i
         network.searchDomains = ["Campus.example."]
         network.dnsServers = [IPAddress("192.0.2.75")!, IPAddress("127.0.0.1")!]
         var router = try Router(config: config, network: network)
-        #expect(router.group == "profile:campus")
+        #expect(router.group == config.profiles[0].cacheGroup)
         #expect(try router.select(DNSName("WWW.campus.example")).upstreams.map(\.endpoint) == ["udp://192.0.2.75"])
         #expect(try router.select(DNSName("example.com")).upstreams.count == 2)
         network.dnsServers = []
@@ -410,27 +420,6 @@ func resolver(_ upstream: FakeUpstream, _ change: (inout Config) -> Void = { _ i
         #expect(NetworkReader.servers(manual: ["127.0.0.1"], original: ["9.9.9.9"], active: ["127.0.0.1"], dhcp: dhcp).map(\.description) == ["9.9.9.9"])
         #expect(NetworkReader.servers(manual: ["127.0.0.1"], original: [], active: ["127.0.0.1"], dhcp: dhcp) == dhcp)
         #expect(NetworkReader.servers(manual: [], original: nil, active: ["10.0.0.2"], dhcp: dhcp).map(\.description) == ["10.0.0.2"])
-    }
-    @Test func rustConfigurationIsImported() throws {
-        let config = try Config(rustTOML: """
-        listen = "127.0.0.1:53" # 注释
-        upstreams = [
-            "https://1.1.1.1/dns-query",
-            "https://dns.google/dns-query",
-        ]
-        ttl = 21600
-        cache_optimistic = false
-        [macos]
-        manage_dns = true
-        network_service = "Wi-Fi"
-        [[wifi_profiles]]
-        name = "campus"
-        ssid = "edu#roam"
-        system_domains = ["campus.example"]
-        dns_servers = []
-        """)
-        #expect(config.upstreams.count == 2 && config.minimumTTL == 21600 && !config.manageDNS)
-        #expect(config.profiles[0].ssid == "edu#roam" && config.profiles[0].domains == ["campus.example"])
     }
 }
 
