@@ -10,13 +10,23 @@ public actor Resolver {
     /// 正在进行、仍允许写入缓存的查询，按发出的先后编号。清除、刷新或切换网络会撤销对应的许可；
     /// 同一条记录有更晚发出的查询成功时，更早的也会撤销，旧结果因此不会写回。
     private enum Origin { case foreground, prefetch, background }
-    private struct Permit { let name: DNSName; let key: CacheKey?; var origin: Origin }
+    private struct Permit {
+        let name: DNSName
+        let key: CacheKey?
+        var origin: Origin
+        /// 登记时的暂停状态编号，用来发现等待期间暂停过。
+        let mode: Int
+        /// 比它更早发出、在它等待期间才写入的同名记录。它若得知域名不存在，这些也要删除。
+        var older: Set<CacheKey> = []
+    }
     private var permits: [Int: Permit] = [:]
     private var lastPermit = 0
     /// 每次切换缓存组或清空后递增。
     private var epoch = 0
     /// 只有切组加载期间需要记录增量。再次切组时把它和旧组内容一起交给磁盘。
     private var loading: SnapshotChanges?
+    /// 等加载结束才能继续的查看和手动刷新。
+    private var loadWaiters: [CheckedContinuation<Void, Never>] = []
     /// 缓存过的记录类型，用来找出同一域名的其他记录，不必遍历整个缓存。
     private var cachedTypes: Set<UInt16>
     /// 上游每变一次就递增；正在等待旧上游的查询随之取消。
@@ -283,9 +293,12 @@ public actor Resolver {
         reply.edns?.extendedRCode = extended
         let entry = CacheEntry(reply, minimumTTL: UInt32(config.minimumTTL), errorTTL: UInt32(config.servfailTTL), isExact: isUpstreamHost(query.questions[0].name))
         let key = CacheKey(query), failed = entry.message.rcode == RCode.servFail
-        guard permits[permit] != nil else { return Fetched(entry: entry, outcome: .discarded) }
+        guard let request = permits[permit] else { return Fetched(entry: entry, outcome: .discarded) }
+        // 暂停后不再写入后台刷新的结果，即使已经恢复；有客户端在等的照常处理。
+        let mode = cache.mode
+        guard foreground || !mode.paused && mode.version == request.mode else { return Fetched(entry: entry, outcome: .discarded) }
         let gone = entry.deniesName
-        if gone { removeSiblings(of: key, before: sent) }
+        if gone { removeSiblings(of: key, before: sent, older: request.older) }
         // 等待期间另一个查询已经成功，不能用失败盖掉它。
         if failed, let good = cache.update({ $0.peek(key) }), good.isFresh(), good.message.rcode != RCode.servFail { return Fetched(entry: good, outcome: .kept) }
         if !entry.isFresh(), entry.isConclusive {
@@ -297,7 +310,7 @@ public actor Resolver {
         // 提前刷新只更新已有的记录或使用空位，不挤掉别的记录。
         if permits[permit]?.origin == .prefetch, !hasRoom(for: key) { return Fetched(entry: entry, outcome: .notStored) }
         // 只有真实查询才算使用；后台刷新不能让域名一直保持常用。
-        insert(entry, for: key, touched: foreground)
+        insert(entry, for: key, permit: permit, touched: foreground)
         if !failed { revokeOlder(than: permit, key, allTypes: gone) }
         return Fetched(entry: entry, outcome: .stored)
     }
@@ -306,15 +319,15 @@ public actor Resolver {
     private func isUpstreamHost(_ name: DNSName) -> Bool { router.bootstrap[name.lowercased] != nil }
     /// 域名不存在时，同名的其他类型也不该再用旧结果，删除后下次重新询问。
     /// 不直接替它们回答“不存在”：有些服务器只对 AAAA 误报，而 A 记录是有的。
-    @discardableResult private func removeSiblings(of key: CacheKey, before sent: Date) -> Int {
+    @discardableResult private func removeSiblings(of key: CacheKey, before sent: Date, older: Set<CacheKey>) -> Int {
         var removed = 0
         loading?.gone.insert(.init(key))
         for type in cachedTypes {
             for dnssecOK in [false, true] {
                 let sibling = CacheKey(name: key.name, type: type, klass: key.klass, dnssecOK: dnssecOK)
                 if sibling == key { continue }
-                // 查询发出之后才得到的结果更新，保留。
-                if let entry = cache.update({ $0.peek(sibling) }), entry.isPositive, entry.storedAt < sent { remove(sibling); removed += 1 }
+                // 以发出的先后为准：更晚发出的查询得到的结果保留。
+                if let entry = cache.update({ $0.peek(sibling) }), entry.isPositive, entry.storedAt < sent || older.contains(sibling) { remove(sibling); removed += 1 }
             }
         }
         return removed
@@ -368,7 +381,8 @@ public actor Resolver {
     /// 每批最多 4 条，批次之间停顿，不会一下子发出大量查询。
     public func prefetch(now: Date = Date(), pause: Duration = .seconds(1)) async {
         recordUses(now: now)
-        guard !Task.isCancelled, config.prefetch, !prefetching, !cache.paused else { return }
+        // 读完快照之前不知道还有没有空位；切换完成后 App 会重新安排。
+        guard !Task.isCancelled, config.prefetch, !prefetching, !cache.paused, loading == nil else { return }
         prefetching = true
         defer { prefetching = false }
         prefetchAfter = prefetchAfter.filter { $0.value > now }
@@ -379,13 +393,13 @@ public actor Resolver {
             _ = cache.pruneAndCount(now: current) { isUsable($0, current) }
         }
         // 先按容量选出常用集合，再找缺失项。期间缩小了容量，也由每次查询前的空位检查停下。
-        var due = history.frequent(router, now: now).prefix(config.cacheCapacity).filter { key in
+        var due = Array(history.frequent(router, now: now).prefix(config.cacheCapacity).filter { key in
             prefetchAfter[key] == nil && needsPrefetch(key, now)
-        }.prefix(100)
+        }.prefix(100))
         // 断网时尽快停下，下一分钟再试。
         while !Task.isCancelled, !due.isEmpty, started == epoch, config.prefetch, !cache.paused {
-            let batch = due.prefix(4)
-            due = due.dropFirst(4)
+            let batch = nextBatch(&due)
+            if batch.isEmpty { return }
             let results = await withTaskGroup(of: Bool?.self) { group in
                 for key in batch { group.addTask { await self.prefetch(key, now, started) } }
                 var results: [Bool] = []
@@ -394,6 +408,23 @@ public actor Resolver {
             }
             if results.contains(false) && !results.contains(true) || due.isEmpty { return }
             do { try await Task.sleep(for: pause) } catch { return }
+        }
+    }
+
+    /// 按常用程度取下一批。空位先留给更常用的域名，剩下的等有空位再补；更新已有的记录不占名额。
+    private func nextBatch(_ due: inout [CacheKey]) -> [CacheKey] {
+        cache.update { cache in
+            var free = cache.capacity - cache.count, batch: [CacheKey] = []
+            due.removeAll { key in
+                guard batch.count < 4 else { return false }
+                if cache.peek(key) == nil {
+                    guard free > 0 else { return false }
+                    free -= 1
+                }
+                batch.append(key)
+                return true
+            }
+            return batch
         }
     }
 
@@ -447,7 +478,7 @@ public actor Resolver {
 
     private func grant(_ name: DNSName, _ key: CacheKey? = nil, origin: Origin = .foreground) -> Int {
         lastPermit += 1
-        permits[lastPermit] = Permit(name: name.lowercased, key: key, origin: origin)
+        permits[lastPermit] = Permit(name: name.lowercased, key: key, origin: origin, mode: cache.mode.version)
         return lastPermit
     }
     /// 撤销该域名在途查询的写入许可，并让之后的查询重新访问上游。
@@ -460,15 +491,29 @@ public actor Resolver {
     }
     private func revokeAll() {
         epoch += 1
-        loading = nil
+        finishLoading()
         permits = [:]; flights = [:]; refreshing = [:]; backoff = [:]; prefetchAfter = [:]
     }
 
-    private func insert(_ entry: CacheEntry, for key: CacheKey, touched: Bool = false) {
+    private func finishLoading() {
+        loading = nil
+        let waiters = loadWaiters
+        loadWaiters = []
+        for waiter in waiters { waiter.resume() }
+    }
+    /// 读完快照之前不知道有哪些记录。期间又切换网络或清空时也会返回，由调用者检查许可。
+    private func waitForLoading() async {
+        if loading != nil { await withCheckedContinuation { loadWaiters.append($0) } }
+    }
+
+    private func insert(_ entry: CacheEntry, for key: CacheKey, permit: Int, touched: Bool = false) {
         let now = Date()
         noteChange(key)
         backoff[key] = nil
         cachedTypes.insert(key.type)
+        for id in permits.keys where permits[id]?.name == key.name {
+            if id > permit { permits[id]?.older.insert(key) } else { permits[id]?.older.remove(key) }
+        }
         cache.update { cache in
             let evicted = cache.insert(entry, for: key, touched: touched) { !isUsable($0, now) }
             // 与插入在同一把锁内完成，读者不会看到只更新了一半的地址对。
@@ -644,11 +689,13 @@ public actor Resolver {
         await removeProfiles(deleted)
         do { try await saveHistory() } catch { log.error("保存使用历史失败：\(error.localizedDescription)") }
         guard started == epoch else { return }
-        defer { if started == epoch { loading = nil } }
+        defer { if started == epoch { finishLoading() } }
         do {
             let loaded = try await disk.load(group: newRouter.group, identity: identity)
             guard started == epoch else { return }
             let now = Date()
+            // 期间写入又已失效的不占位置；是否改动过另有记录，不会因此恢复旧结果。
+            _ = cache.pruneAndCount(now: now) { isUsable($0, now) }
             let current = cache.entries()
             let merged = SnapshotPolicy(router, config).merge(loaded, keeping: current, changes: loading, now: now)
             cachedTypes.formUnion(merged.cache.keys.map(\.type))
@@ -691,8 +738,11 @@ public actor Resolver {
         return usage
     }
 
-    public func show(_ domain: String) throws -> String {
-        let name = try DNSName(domain).lowercased, now = Date()
+    public func show(_ domain: String) async throws -> String {
+        let name = try DNSName(domain).lowercased
+        // 还没读完时不能说“未缓存”。
+        await waitForLoading()
+        let now = Date()
         let found = cache.matching(name).filter { isUsable($0.value, now) }
         if found.isEmpty { return tr("\(name) 未缓存", "\(name) is not cached") }
         return found.sorted { ($0.key.type, $0.key.dnssecOK ? 1 : 0) < ($1.key.type, $1.key.dnssecOK ? 1 : 0) }.map { key, entry in
@@ -728,15 +778,23 @@ public actor Resolver {
 
     /// 重新查询已有的类型；没有缓存时查询 A 和 AAAA。任何一项失败都保留原记录。
     public func refresh(_ domain: String) async throws -> String {
-        let name = try DNSName(domain).lowercased
-        if Router.isCaptivePortal(name) { throw DNSError(tr("\(name) 用于检测 Wi-Fi 登录，从不缓存", "\(name) is used to detect Wi-Fi login pages and is never cached")) }
-        if router.isLocalNetwork(name) { throw DNSError(tr("\(name) 是局域网名称，每次都直接询问当前网络的 DNS，不缓存", "\(name) is a local network name. It always goes to the current network's DNS and is never cached")) }
-        let mode = cache.mode
-        if mode.paused { throw DNSError(tr("暂停期间不能刷新，请先恢复", "Can't refresh while paused. Resume first")) }
+        let name = try DNSName(domain).lowercased, mode = cache.mode
         // batch 管整批是否还有效；每种记录另外登记，才能和其他查询比较先后。
-        let target = Target(pool: try router.select(name), routing: routing), batch = grant(name)
+        let batch = grant(name)
         var granted = [batch]
         defer { for id in granted { permits[id] = nil } }
+        func checkPermit() throws {
+            try Task.checkCancellation()
+            guard cache.mode.version == mode.version else { throw DNSError(tr("期间 DNSBar 已暂停或恢复，未写入结果", "DNSBar was paused or resumed meanwhile; the result was not stored")) }
+            guard permits[batch] != nil else { throw DNSError(tr("期间网络已切换或缓存被清除，未写入结果", "The network changed or the cache was cleared meanwhile; the result was not stored")) }
+        }
+        // 刚切换网络时先等缓存读完，否则会漏掉已有的类型。
+        await waitForLoading()
+        try checkPermit()
+        if Router.isCaptivePortal(name) { throw DNSError(tr("\(name) 用于检测 Wi-Fi 登录，从不缓存", "\(name) is used to detect Wi-Fi login pages and is never cached")) }
+        if router.isLocalNetwork(name) { throw DNSError(tr("\(name) 是局域网名称，每次都直接询问当前网络的 DNS，不缓存", "\(name) is a local network name. It always goes to the current network's DNS and is never cached")) }
+        if mode.paused { throw DNSError(tr("暂停期间不能刷新，请先恢复", "Can't refresh while paused. Resume first")) }
+        let target = Target(pool: try router.select(name), routing: routing)
         var queries = cache.matching(name).map { key, _ in
             var query = Message.query(name, type: key.type)
             query.questions[0].klass = key.klass
@@ -746,11 +804,6 @@ public actor Resolver {
         if queries.isEmpty { queries = [RRType.a, RRType.aaaa].map { Message.query(name, type: $0) } }
         var updates: [(permit: Int, sent: Date, key: CacheKey, entry: CacheEntry)] = []
         var referred = false
-        func checkPermit() throws {
-            try Task.checkCancellation()
-            guard cache.mode.version == mode.version else { throw DNSError(tr("期间 DNSBar 已暂停或恢复，未写入结果", "DNSBar was paused or resumed meanwhile; the result was not stored")) }
-            guard permits[batch] != nil else { throw DNSError(tr("期间网络已切换或缓存被清除，未写入结果", "The network changed or the cache was cleared meanwhile; the result was not stored")) }
-        }
         for query in queries {
             // 换网络或暂停后，剩下的查询不能再发给原来的上游。
             try checkPermit()
@@ -780,13 +833,13 @@ public actor Resolver {
         // 避免同批 AAAA 误报导致有效的 A 回答被撤销。
         let sameBatch = Set(granted)
         for update in updates where update.entry.deniesName && permits[update.permit] != nil {
-            removed += removeSiblings(of: update.key, before: update.sent)
+            removed += removeSiblings(of: update.key, before: update.sent, older: permits[update.permit]?.older ?? [])
             revokeOlder(than: update.permit, update.key, allTypes: true, excluding: sameBatch)
         }
         for (permit, _, key, entry) in updates {
             guard permits[permit] != nil else { superseded += 1; continue }
             if entry.isFresh() {
-                insert(entry, for: key)
+                insert(entry, for: key, permit: permit)
                 inserted.append(key)
             } else {
                 if cache.update({ $0.peek(key) }) != nil { removed += 1 }
