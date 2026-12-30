@@ -63,9 +63,8 @@ public struct CacheEntry: Sendable {
         self.isPositive = positive
     }
 
-    /// 上游给“没有结果”的有效期；没有给出时为 0，不能保存。
+    /// 上游给“没有结果”的有效期，由 SOA 决定，同时带有 NS 也一样（RFC 2308 第 2.2 节）；没有给出时为 0，不能保存。
     private static func negativeTTL(_ message: Message) -> UInt32 {
-        if message.authorities.contains(where: { $0.type == RRType.ns }) { return 0 }
         let ttl = message.authorities.compactMap { record in record.soaMinimum.map { min(record.ttl, $0) } }.min() ?? 0
         // 只有别名而没有最终记录时，也不能超过别名自己的有效期。
         return message.answers.map(\.ttl).reduce(ttl, min)
@@ -88,8 +87,9 @@ public struct CacheEntry: Sendable {
         guard original > storedAt else { return nil }
         let deadline: Date
         if isAddress, message.rcode == RCode.noError, let partner, partner.isPositive,
-           !partner.isExact, partner.isFresh(now) {
-            // 单地址族独立于“没有地址”设置，只限制额外延长的时间。经过别名得到的同样处理：那个地址本身也延长了。
+           !partner.isExact, partner.isFresh(now), partner.aliasChain == aliasChain {
+            // 单地址族独立于“没有地址”设置，只限制额外延长的时间。
+            // 两者的别名要指向同一处：旧目标的地址不能说明新目标也只有一种地址。
             deadline = max(original, min(storedAt.addingTimeInterval(Double(config.minimumTTL)), partner.expiresAt))
         } else {
             let seconds = message.rcode == RCode.nxDomain ? config.nxDomainTTL : isAddress ? config.noAddressTTL : config.noRecordTTL
@@ -100,6 +100,20 @@ public struct CacheEntry: Sendable {
         // 延长后不再声称已验证。
         if deadline > original { message.authenticData = false }
         return CacheEntry(message: message, storedAt: storedAt, expiresAt: deadline)
+    }
+
+    /// 从所查询的域名开始依次经过的别名；直接回答时为空。
+    var aliasChain: [DNSName] {
+        guard let question = message.questions.first else { return [] }
+        var aliases: [DNSName: DNSName] = [:], chain: [DNSName] = []
+        for record in message.answers where record.type == RRType.cname && record.klass == question.klass && record.data.count <= 255 {
+            let name = record.name.lowercased
+            if aliases[name] == nil { aliases[name] = DNSName(wire: record.data).lowercased }
+        }
+        // 每条别名只走一次，遇到循环也会停止。
+        var name = question.name.lowercased
+        while let next = aliases.removeValue(forKey: name) { chain.append(next); name = next }
+        return chain
     }
 
     /// 沿别名找到了所查询的记录才算有结果；只有别名属于否定回答（RFC 2308 第 2.2 节）。

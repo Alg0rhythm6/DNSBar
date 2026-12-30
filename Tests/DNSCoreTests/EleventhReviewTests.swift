@@ -59,8 +59,8 @@ import Localization
             return a
         }
         var c = Config()
+        // 设置里不允许这么小，这里只为容易填满。
         c.cacheCapacity = limit
-        try c.validate()
         let r = Resolver(config: c, router: try Router(pool: upstream.pool), store: SnapshotStore(directory: dir))
         let result = try await r.refresh("www.example")
         let kept = await r.usage().fresh

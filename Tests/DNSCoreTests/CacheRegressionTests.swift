@@ -177,9 +177,14 @@ import Testing
     @Test(arguments: [false, true]) func savedPartnerMayFollowNegative(_ aliased: Bool) throws {
         let now = Date(), old = now.addingTimeInterval(-300)
         let a = try question("host.example"), b = try question("host.example", RRType.aaaa)
-        let positive = CacheEntry(reply(a), minimumTTL: 3600, now: old)
-        var missing = SingleFamilyTests.nothing(b)
-        if aliased { missing.answers = [Record(name: b.questions[0].name, type: RRType.cname, ttl: 20, data: try DNSName("edge.example").wire)] }
+        var address = reply(a), missing = SingleFamilyTests.nothing(b)
+        if aliased {
+            let edge = try DNSName("edge.example"), alias = Record(name: b.questions[0].name, type: RRType.cname, ttl: 20, data: edge.wire)
+            address.answers[0].name = edge
+            address.answers.insert(alias, at: 0)
+            missing.answers = [alias]
+        }
+        let positive = CacheEntry(address, minimumTTL: 3600, now: old)
         let negative = CacheEntry(message: missing, storedAt: old, expiresAt: old.addingTimeInterval(3600))
         let policy = try SnapshotPolicy(Router(config: Config(), network: NetworkContext()), Config())
         let result = policy.merge([negative, positive], now: now)

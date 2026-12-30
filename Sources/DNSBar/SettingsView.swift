@@ -106,7 +106,7 @@ struct SettingsView: View {
         Form {
             Section {
                 number(tr("最小 TTL（秒）", "Minimum TTL (s)"), $draft.minimumTTL, step: 600, in: 1...604_800, seconds: true)
-                number(tr("容量（条）", "Capacity (entries)"), $draft.cacheCapacity, step: 10_000, in: 1...1_000_000)
+                number(tr("容量（条，至少 1000）", "Capacity (entries, at least 1,000)"), $draft.cacheCapacity, step: 10_000, in: Config.capacityRange)
                 number(tr("保存到磁盘的间隔（秒）", "Save to disk every (s)"), $draft.syncInterval, step: 300, in: 10...86_400, seconds: true)
                 number(tr("失败结果缓存（秒，0 关闭）", "Cache failures for (s, 0 = off)"), $draft.servfailTTL, in: 0...30)
             }
@@ -138,7 +138,7 @@ struct SettingsView: View {
                     LabeledContent(tr("本次启动后已提前刷新", "Refreshed early since launch"), value: tr("\(model.usage.prefetched) 次", plural(model.usage.prefetched, "time", "times")))
                 }
             } footer: {
-                note(tr("根据你的使用历史，在快过期时或切换网络后，在后台慢慢更新。公共域名的使用历史所有网络共用；“DNS 分流”里的内部域名按网络另外保存，只在对应的网络里更新。历史只保存在本机，退出 App 不会丢失；关掉这个开关会全部删除，清空缓存会删除公共的和当前网络的。低电量模式下暂停。", "Based on your usage history, entries are updated slowly in the background shortly before they expire or after you change networks. All networks share the history of public domains. Internal domains from DNS Routing are kept separately for each network and updated only there. The history stays on this Mac and survives quitting the app. Turning this off deletes all of it; clearing the cache deletes the shared history and that of the current network. Paused in Low Power Mode."))
+                note(tr("根据你的使用历史，在快过期时或切换网络后，在后台慢慢更新。公共域名的使用历史所有网络共用；“DNS 分流”里的内部域名按网络另外保存，只在对应的网络里更新。历史只保存在本机，退出 App 不会丢失；关掉这个开关会全部删除，清空缓存会删除公共的和当前网络的。缓存已满时不再加入新的，只更新已有的。低电量模式下暂停。", "Based on your usage history, entries are updated slowly in the background shortly before they expire or after you change networks. All networks share the history of public domains. Internal domains from DNS Routing are kept separately for each network and updated only there. The history stays on this Mac and survives quitting the app. Turning this off deletes all of it; clearing the cache deletes the shared history and that of the current network. When the cache is full, only existing entries are updated. Paused in Low Power Mode."))
             }
             Section {
                 LabeledContent(tr("快照文件", "Snapshot file"), value: Int64(model.usage.fileBytes).formatted(.byteCount(style: .file).locale(model.language.locale)))

@@ -31,6 +31,8 @@ public struct Config: Codable, Hashable, Sendable {
     /// 成功响应的最小 TTL，更长的保持不变。
     public var minimumTTL = 3600
     public var cacheCapacity = 66_666
+    /// 至少是提前刷新上限（500 条）的两倍，常用域名因此不会占满缓存。
+    public static let capacityRange = 1000...1_000_000
     public var syncInterval = 1800
     public var timeout = 5
     public var optimistic = false
@@ -66,7 +68,7 @@ public struct Config: Codable, Hashable, Sendable {
             guard let address = IPAddress(server), !address.isLocal else { throw DNSError(tr("解析 DoH 域名的 DNS 必须是 IP 地址，且不能是本机：\(server)", "The DNS for DoH host names must be an IP address other than this Mac: \(server)")) }
         }
         try require((1...604_800).contains(minimumTTL), tr("最小 TTL 必须为 1–604800 秒", "Minimum TTL must be 1–604800 seconds"))
-        try require((1...1_000_000).contains(cacheCapacity), tr("缓存容量必须为 1–1000000", "Cache capacity must be 1–1000000"))
+        try require(Self.capacityRange.contains(cacheCapacity), tr("缓存容量必须为 1000–1000000", "Cache capacity must be 1000–1000000"))
         try require((10...86_400).contains(syncInterval), tr("保存间隔必须为 10–86400 秒", "Save interval must be 10–86400 seconds"))
         try require((1...30).contains(timeout), tr("上游超时必须为 1–30 秒", "Upstream timeout must be 1–30 seconds"))
         try require((1...604_800).contains(optimisticMaxAge) && (1...3600).contains(optimisticAnswerTTL), tr("过期缓存的保留时间或回答 TTL 超出范围", "The retention time or answer TTL for expired entries is out of range"))
@@ -114,7 +116,10 @@ public struct Config: Codable, Hashable, Sendable {
         guard var values = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Config())) as? [String: Any],
               let saved = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw DNSError(tr("设置文件格式错误", "The settings file is malformed")) }
         values.merge(saved) { _, new in new }
-        return try JSONDecoder().decode(Config.self, from: JSONSerialization.data(withJSONObject: values))
+        var config = try JSONDecoder().decode(Config.self, from: JSONSerialization.data(withJSONObject: values))
+        // 旧版本允许更小的容量，改用最小值，不能因此丢掉其他设置。
+        if (1..<capacityRange.lowerBound).contains(config.cacheCapacity) { config.cacheCapacity = capacityRange.lowerBound }
+        return config
     }
 
     public static func load(_ url: URL) throws -> Config {

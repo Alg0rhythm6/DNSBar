@@ -294,6 +294,8 @@ public actor Resolver {
             return Fetched(entry: entry, outcome: .removed)
         }
         guard entry.isFresh(), foreground || !failed else { return Fetched(entry: entry, outcome: .notStored) }
+        // 提前刷新只更新已有的记录或使用空位，不挤掉别的记录。
+        if permits[permit]?.origin == .prefetch, !hasRoom(for: key) { return Fetched(entry: entry, outcome: .notStored) }
         // 只有真实查询才算使用；后台刷新不能让域名一直保持常用。
         insert(entry, for: key, touched: foreground)
         if !failed { revokeOlder(than: permit, key, allTypes: gone) }
@@ -371,7 +373,12 @@ public actor Resolver {
         defer { prefetching = false }
         prefetchAfter = prefetchAfter.filter { $0.value > now }
         let started = epoch
-        // 先按容量选出常用集合，再找缺失项，避免下一轮用低频项挤掉刚刷新的记录。
+        // 缓存已满时先腾出不能再用的，仍然满就不再加入新的。
+        if cache.update({ $0.count >= $0.capacity }) {
+            let current = Date()
+            _ = cache.pruneAndCount(now: current) { isUsable($0, current) }
+        }
+        // 先按容量选出常用集合，再找缺失项。期间缩小了容量，也由每次查询前的空位检查停下。
         var due = history.frequent(router, now: now).prefix(config.cacheCapacity).filter { key in
             prefetchAfter[key] == nil && needsPrefetch(key, now)
         }.prefix(100)
@@ -393,10 +400,12 @@ public actor Resolver {
     private func needsPrefetch(_ key: CacheKey, _ now: Date) -> Bool {
         guard history.canRefresh(key, router), !Router.isCaptivePortal(key.name), !router.isLocalNetwork(key.name),
               flights[key] == nil, refreshing[key] == nil else { return false }
-        guard let entry = cache.update({ $0.peek(key) }) else { return true }
+        guard let entry = cache.update({ $0.peek(key) }) else { return hasRoom(for: key) }
         let lifetime = entry.expiresAt.timeIntervalSince(entry.storedAt)
         return entry.expiresAt.timeIntervalSince(now) < max(120, lifetime / 10)
     }
+
+    private func hasRoom(for key: CacheKey) -> Bool { cache.update { $0.count < $0.capacity || $0.peek(key) != nil } }
 
     /// 返回 false 表示没有得到上游回答，nil 表示不必再查询。
     private func prefetch(_ key: CacheKey, _ now: Date, _ started: Int) async -> Bool? {
@@ -415,6 +424,8 @@ public actor Resolver {
             guard result.outcome != .discarded, !Task.isCancelled, started == epoch,
                   config.prefetch, history.canRefresh(key, router) else { return true }
             let entry = result.entry
+            // 等待期间缓存满了，没有加入；上游是正常的。
+            if result.outcome == .notStored, entry.isFresh(), entry.message.rcode != RCode.servFail { return true }
             if result.outcome == .kept || entry.message.rcode == RCode.servFail {
                 // 上游报错，旧记录仍在，过几分钟再试。
                 prefetchAfter[key] = Date().addingTimeInterval(300)
