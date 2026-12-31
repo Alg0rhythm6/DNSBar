@@ -68,7 +68,8 @@ import HelperShared
         }
         gate.signal()
         let original = await task.value
-        #expect(original.answers.count == 1)
+        // 已经有更新的结果时，迟到的查询也改用它。
+        #expect(original.answers.count == (askAgain ? 2 : 1))
         try #require(r.cachedAnswer(newer)?.rcode == RCode.nxDomain)
         if askAgain { #expect(r.cachedAnswer(a)?.answers.count == 2) }
         else { #expect(r.cachedAnswer(a) == nil) }

@@ -180,7 +180,8 @@ extension ThirdReviewTests {
         try await waitForFirst(p)
         r.setPaused(true)
         #expect(await r.answer(q).answers[0].ttl == 7)
-        #expect(await first.answers[0].ttl == 3600)
+        // 已经暂停，客户端不能记太久，否则暂停迟迟不生效。
+        #expect(await first.answers[0].ttl == 60)
         r.setPaused(false)
         #expect(r.cachedAnswer(q)?.answers[0].ttl ?? 0 > 7)
         #expect(p.queries.count == 1 && n.queries.count == 1)

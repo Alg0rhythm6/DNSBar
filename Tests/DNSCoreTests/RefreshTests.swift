@@ -63,7 +63,7 @@ import os
         let dir = temporary()
         defer { try? FileManager.default.removeItem(at: dir) }
         let early = try FakeUpstream { q, _ in BoundaryTests.referral(q) }
-        let late = try FakeUpstream(delay: 0.15) { q, _ in reply(q) }
+        let late = try FakeUpstream(delay: 0.5) { q, _ in reply(q) }
         let pool = try UpstreamPool([early, late].map { try Upstream("udp://127.0.0.1:\($0.port)", timeout: 2) })
         let r = Resolver(config: Config(), router: Router(pool: pool), store: SnapshotStore(directory: dir))
         let server = try localServer(r)

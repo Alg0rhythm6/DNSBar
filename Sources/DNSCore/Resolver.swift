@@ -121,6 +121,9 @@ public actor Resolver {
         var errorDescription: String? { tr("期间网络或上游已切换，请重试", "The network or upstreams changed meanwhile. Try again") }
     }
 
+    /// 没有缓存的回答最多让客户端记这么久。
+    private static let uncachedTTL: UInt32 = 60
+
     /// 等待期间换了网络，就改用新的上游重新查询；retry 是已经重来的次数。
     private func resolve(_ query: Message, retry: Int = 0, previousMode: Int? = nil, requiredGroup: String? = nil) async -> Message {
         // 整个查询只在这里判断一次是否暂停：用哪个上游和能不能写缓存必须一致，
@@ -157,7 +160,7 @@ public actor Resolver {
                 reply.questions = query.questions
                 // 这里不缓存的回答换个网络或登录后就可能不同，也不能让系统按设置里的上限记很久。
                 // 在这里限制，暂停期间发出、恢复后才收到的回答也不会漏掉。
-                reply.mapTTL { min($0, 60) }
+                reply.mapTTL { min($0, Self.uncachedTTL) }
                 return reply
             } catch where error is Rerouted && retry < 3 {
                 return await resolve(query, retry: retry + 1, previousMode: mode.version, requiredGroup: internalGroup)
@@ -177,13 +180,23 @@ public actor Resolver {
             if retry == 0 { stats.record { $0.misses += 1 } }
             task = startFlight(query, key, target, .foreground).task
         }
-        do { return try await task.value.entry.response(to: query) }
+        do { return reply(to: query, key, try await task.value) }
         catch where error is Rerouted && retry < 3 {
             return await resolve(query, retry: retry + 1, previousMode: mode.version, requiredGroup: internalGroup)
         } catch {
             log.error("上游失败：\(error.localizedDescription, privacy: .private)")
             return query.errorResponse(RCode.servFail)
         }
+    }
+
+    /// 等待期间可能已被清除、刷新或更新，以现在的缓存为准。没有留在缓存里的回答，不能让客户端记很久。
+    private func reply(to query: Message, _ key: CacheKey, _ result: Fetched) -> Message {
+        if !cache.paused, let entry = cache.update({ $0.peek(key) }), entry.isFresh() { return entry.response(to: query) }
+        var reply = result.entry.response(to: query)
+        // 已经作废的只供这一次使用。
+        let limit = result.outcome == .discarded ? 0 : Self.uncachedTTL
+        reply.mapTTL { min($0, limit) }
+        return reply
     }
 
     // MARK: 暂停
@@ -314,7 +327,11 @@ public actor Resolver {
         }
         guard entry.isFresh(), foreground || !failed else { return Fetched(entry: entry, outcome: .notStored) }
         // 提前刷新只更新已有的记录或使用空位，不挤掉别的记录。
-        if permits[permit]?.origin == .prefetch, !hasRoom(for: key) { return Fetched(entry: entry, outcome: .notStored) }
+        if permits[permit]?.origin == .prefetch, !hasRoom(for: key) {
+            // 没有位置保存“不存在”，更早发出的同名查询也不能再写入。
+            if gone { revokeOlder(than: permit, key, allTypes: true) }
+            return Fetched(entry: entry, outcome: .notStored)
+        }
         // 只有真实查询才算使用；后台刷新不能让域名一直保持常用。
         insert(entry, for: key, permit: permit, touched: foreground)
         if !failed { revokeOlder(than: permit, key, allTypes: gone) }
@@ -746,8 +763,8 @@ public actor Resolver {
 
     public func show(_ domain: String) async throws -> String {
         let name = try DNSName(domain).lowercased
-        // 还没读完时不能说“未缓存”。
-        await waitForLoading()
+        // 还没读完时不能说“未缓存”。等待期间又切换了网络，就继续等新的读完。
+        while loading != nil { await waitForLoading() }
         let now = Date()
         let found = cache.matching(name).filter { isUsable($0.value, now) }
         if found.isEmpty { return tr("\(name) 未缓存", "\(name) is not cached") }
