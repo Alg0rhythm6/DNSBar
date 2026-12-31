@@ -208,7 +208,11 @@ public final class DNSServer: @unchecked Sendable {
             var yes: Int32 = 1, limit = timeval(tv_sec: 30, tv_usec: 0)
             _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK)
             _ = fcntl(client, F_SETFD, FD_CLOEXEC)
-            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, 4)
+            // 对方已经断开时会设置失败。不能继续使用：向它写入会收到 SIGPIPE，整个程序随之结束。
+            guard setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, 4) == 0 else {
+                lock.withLock { _ = clients.remove(client); close(client) }
+                continue
+            }
             setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
             setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &limit, socklen_t(MemoryLayout<timeval>.size))
             let thread = Thread { [self] in

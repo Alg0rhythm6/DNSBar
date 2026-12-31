@@ -191,7 +191,9 @@ public actor Resolver {
 
     /// 等待期间可能已被清除、刷新或更新，以现在的缓存为准。没有留在缓存里的回答，不能让客户端记很久。
     private func reply(to query: Message, _ key: CacheKey, _ result: Fetched) -> Message {
-        if !cache.paused, let entry = cache.update({ $0.peek(key) }), entry.isFresh() { return entry.response(to: query) }
+        // 缓存里只是另一次查询短暂记下的失败时，仍用这次得到的回答。
+        if !cache.paused, let entry = cache.update({ $0.peek(key) }), entry.isFresh(),
+           entry.message.rcode != RCode.servFail || result.entry.message.rcode == RCode.servFail { return entry.response(to: query) }
         var reply = result.entry.response(to: query)
         // 已经作废的只供这一次使用。
         let limit = result.outcome == .discarded ? 0 : Self.uncachedTTL

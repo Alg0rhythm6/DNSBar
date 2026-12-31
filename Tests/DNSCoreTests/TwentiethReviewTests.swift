@@ -44,6 +44,26 @@ import os
         if action.hasPrefix("flush") { #expect(answer.ttl == 0 && r.cachedAnswer(q) == nil) } else { #expect(answer.ttl > 21000) }
     }
 
+    /// 清除后新查询失败，迟到的正常回答不能被这次失败顶掉，但也不能让客户端记住。
+    @Test func lateAnswerIsPreferredToAFailure() async throws {
+        let dir = temporary(), gate = DispatchSemaphore(value: 0), first = OSAllocatedUnfairLock(initialState: true)
+        defer { gate.signal(); try? FileManager.default.removeItem(at: dir) }
+        let u = try FakeUpstream { q, _ in
+            guard first.withLock({ value in defer { value = false }; return value }) else { return q.errorResponse(RCode.servFail) }
+            _ = gate.wait(timeout: .now() + 5)
+            return reply(q)
+        }
+        let r = Resolver(config: Config(), router: Router(pool: try u.pool), store: SnapshotStore(directory: dir)), q = try question("wait.example")
+        let pending = Task { await r.answer(q) }
+        try await waitUntil { u.queries.count == 1 }
+        _ = try await r.flush("wait.example")
+        #expect(await r.answer(q).rcode == RCode.servFail)
+        gate.signal()
+        let message = await pending.value
+        #expect(message.rcode == RCode.noError && message.answers.first?.ttl == 0)
+        #expect(r.cachedAnswer(q)?.rcode == RCode.servFail)
+    }
+
     /// 转介，或带有 0 秒记录的回答都没有缓存，最长 60 秒；设置更短时按设置。
     @Test(arguments: ["referral", "zero"], [(3600, UInt32(60)), (7, 7)])
     func uncachedAnswersStayShort(_ kind: String, _ limit: (Int, UInt32)) async throws {
@@ -100,6 +120,32 @@ import os
         #expect(r.cachedAnswer(a) == nil)
         try await r.save()
         #expect(Resolver(config: c, router: router, store: store).cachedAnswer(a) == nil)
+    }
+
+    /// 客户端发完查询立刻断开，不能让整个程序被 SIGPIPE 结束。没有处理好时，测试进程会直接退出。
+    @Test func resetConnectionsAreHarmless() async throws {
+        let dir = temporary()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let u = try FakeUpstream { q, _ in reply(q) }, q = try question("reset.example"), packet = q.encoded()
+        let r = Resolver(config: Config(), router: Router(pool: try u.pool), store: SnapshotStore(directory: dir))
+        _ = await r.answer(q)
+        let server = try localServer(r)
+        server.start()
+        defer { server.stop() }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET); address.sin_port = server.port.bigEndian; address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        for _ in 0..<1500 {
+            let client = socket(AF_INET, SOCK_STREAM, 0)
+            var yes: Int32 = 1, reset = linger(l_onoff: 1, l_linger: 0)
+            setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &yes, 4)
+            setsockopt(client, SOL_SOCKET, SO_LINGER, &reset, socklen_t(MemoryLayout<linger>.size))
+            _ = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(client, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+            let bytes = [0, UInt8(packet.count)] + packet
+            send(client, bytes, bytes.count, 0)
+            close(client)
+        }
+        let answer = try await Upstream("tcp://127.0.0.1:\(server.port)", timeout: 5).query(q)
+        #expect(answer.answers.count == 1)
     }
 
     /// 等待期间又切换了网络，查看要等新网络的缓存读完。
