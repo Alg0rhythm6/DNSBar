@@ -47,6 +47,9 @@ public struct Config: Codable, Hashable, Sendable {
     /// 域名不存在。
     public var nxDomainTTL = 0
     var negativeTTLs: [Int] { [noAddressTTL, noRecordTTL, nxDomainTTL] }
+    /// 交给系统和其他程序的 TTL 上限。它们自己也缓存回答，那一层 DNSBar 清不掉。
+    public var clientTTL = 60
+    public static let clientTTLRange = 1...86_400
     /// 常用域名快过期时在后台提前刷新。
     public var prefetch = true
     /// 仅供测试的本机端口，默认关闭；接管系统 DNS 使用的是 53，不依赖它。
@@ -74,6 +77,7 @@ public struct Config: Codable, Hashable, Sendable {
         try require((1...604_800).contains(optimisticMaxAge) && (1...3600).contains(optimisticAnswerTTL), tr("过期缓存的保留时间或回答 TTL 超出范围", "The retention time or answer TTL for expired entries is out of range"))
         try require((0...30).contains(servfailTTL), tr("SERVFAIL 缓存必须为 0–30 秒", "Failure caching must be 0–30 seconds"))
         try require(negativeTTLs.allSatisfy { (0...86_400).contains($0) }, tr("没有结果的保存时间必须为 0–86400 秒", "The time to keep negative answers must be 0–86400 seconds"))
+        try require(Self.clientTTLRange.contains(clientTTL), tr("返回给电脑的 TTL 上限必须为 1–86400 秒", "The maximum TTL sent to this Mac must be 1–86400 seconds"))
         try require((1024...65_535).contains(localPort), tr("本地端口必须为 1024–65535", "The local port must be 1024–65535"))
         try require(!networkService.isEmpty && !networkService.hasPrefix("-"), tr("网络服务名称无效", "Invalid network service name"))
         var names = Set<String>()

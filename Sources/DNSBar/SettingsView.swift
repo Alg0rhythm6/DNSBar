@@ -118,6 +118,11 @@ struct SettingsView: View {
                 note(tr("0 表示按上游给的时间。对方临时出错时，“没有”也会记这么久，所以“没有地址”和“域名不存在”不宜太长，建议不超过 10 分钟；可以在菜单里刷新或清除域名。只缺 IPv4 或只缺 IPv6 时，按最小 TTL 保存，不受这里影响。", "0 follows the upstream. A temporary error on the other side is remembered just as long, so keep “No address” and “Domain doesn't exist” short, ideally up to 10 minutes. You can refresh or clear a domain from the menu. If only IPv4 or only IPv6 is missing, the minimum TTL applies instead."))
             }
             Section {
+                number(tr("返回给电脑的 TTL 上限（秒）", "Maximum TTL sent to this Mac (s)"), $draft.clientTTL, step: 60, in: Config.clientTTLRange, seconds: true)
+            } footer: {
+                note(tr("macOS 和其他程序收到回答后，最多自己记这么久，默认 60 秒。DNSBar 里剩余的时间更短时，按剩余时间返回。设得越长，来问 DNSBar 的次数越少，但清除、刷新、暂停后生效越慢，常用域名的统计也会变少，建议不超过 5 分钟。暂停期间和局域网名称最长 60 秒。不影响 DNSBar 自己保存多久。", "How long macOS and other programs may keep an answer themselves. The default is 60 seconds. If less time is left in DNSBar, the remaining time is sent. A longer time means fewer queries to DNSBar, but clearing, refreshing and pausing take effect later and fewer uses count toward frequent domains. Up to 5 minutes is recommended. While paused, and for local network names, the maximum is 60 seconds. This doesn't change how long DNSBar keeps entries."))
+            }
+            Section {
                 Toggle(tr("先返回过期答案，再后台刷新", "Serve expired answers, then refresh in background"), isOn: $draft.optimistic)
                 if draft.optimistic {
                     number(tr("过期后最长保留（秒）", "Keep expired answers for up to (s)"), $draft.optimisticMaxAge, step: 600, in: 1...604_800, seconds: true)

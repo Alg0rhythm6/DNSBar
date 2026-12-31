@@ -170,14 +170,14 @@ public final class DNSServer: @unchecked Sendable {
             case .query(let value): query = value
             }
             if let answer = resolver.cachedAnswer(query) {
-                respond(Self.encode(answer, for: query, udp: true), to: peer, since: started)
+                respond(Self.encode(answer, for: query, limit: resolver.clientTTL, udp: true), to: peer, since: started)
                 continue
             }
             // 过载时丢弃，客户端会自行重试。
             guard waiting < 1024 else { continue }
             waiting += 1
             Task { [peer] in
-                let reply = Self.encode(await resolver.answer(query), for: query, udp: true)
+                let reply = Self.encode(await resolver.answer(query), for: query, limit: resolver.clientTTL, udp: true)
                 queue.async { [self] in
                     waiting -= 1
                     respond(reply, to: peer, since: started)
@@ -257,11 +257,7 @@ public final class DNSServer: @unchecked Sendable {
         error.flags = 0x8080 | RCode.formErr
         return .invalid(reply: error.encoded())
     }
-    /// macOS 自己也缓存回答，那一层 DNSBar 清不掉。只让它记很短的时间，
-    /// 清除、刷新、暂停和切换网络才能很快生效；再次询问时由这里的缓存回答，几乎没有代价。
-    static let clientTTL: UInt32 = 60
-
-    private static func encode(_ response: Message, for query: Message, udp: Bool) -> [UInt8] {
+    private static func encode(_ response: Message, for query: Message, limit clientTTL: UInt32, udp: Bool) -> [UInt8] {
         var response = response
         response.mapTTL { min($0, clientTTL) }
         let bytes = response.encoded()
@@ -273,7 +269,7 @@ public final class DNSServer: @unchecked Sendable {
         switch parse(packet) {
         case .ignored: nil
         case .invalid(let reply): reply
-        case .query(let query): encode(await resolver.answer(query), for: query, udp: udp)
+        case .query(let query): encode(await resolver.answer(query), for: query, limit: resolver.clientTTL, udp: udp)
         }
     }
 }

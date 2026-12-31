@@ -33,6 +33,9 @@ final class SharedCache: @unchecked Sendable {
     /// 每次暂停或恢复，version 都会变，用来发现等待期间切换过模式。
     var mode: (paused: Bool, version: Int) { state.withLockUnchecked { ($0.paused, $0.modeVersion) } }
 
+    /// 交给客户端的 TTL 上限。
+    var clientTTL: UInt32 { UInt32(clamping: state.withLockUnchecked { $0.config.clientTTL }) }
+
     // MARK: 以下只由 Resolver 调用
 
     func update<T>(_ body: (inout ClockCache) -> T) -> T { state.withLockUnchecked { body(&$0.cache) } }

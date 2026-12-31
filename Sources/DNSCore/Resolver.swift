@@ -155,6 +155,9 @@ public actor Resolver {
                 var reply = try await send(query, to: target)
                 reply.id = query.id
                 reply.questions = query.questions
+                // 这里不缓存的回答换个网络或登录后就可能不同，也不能让系统按设置里的上限记很久。
+                // 在这里限制，暂停期间发出、恢复后才收到的回答也不会漏掉。
+                reply.mapTTL { min($0, 60) }
                 return reply
             } catch where error is Rerouted && retry < 3 {
                 return await resolve(query, retry: retry + 1, previousMode: mode.version, requiredGroup: internalGroup)
@@ -187,6 +190,9 @@ public actor Resolver {
 
     /// 暂停时所有查询原样交给当前网络的 DNS，不读写缓存，也不使用公共上游和分流规则。
     public nonisolated func setPaused(_ paused: Bool) { cache.paused = paused }
+
+    /// 设置里的客户端 TTL 上限。
+    nonisolated var clientTTL: UInt32 { cache.clientTTL }
 
     private func networkPool(_ mode: Int, rereading: Bool = false) throws -> UpstreamPool {
         let now = Date()
