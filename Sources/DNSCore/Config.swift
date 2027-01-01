@@ -105,14 +105,21 @@ public struct Config: Codable, Hashable, Sendable {
 
     public func selectedProfile(ssid: String?, searchDomains: [String]) -> WifiProfile? {
         if let fixedProfile { return profiles.first { $0.name == fixedProfile } }
-        let found = Set(searchDomains.compactMap { try? DNSName($0).lowercased })
         // 同一个 SSID 下优先匹配搜索域，同等条件保持配置顺序。
-        let specific = profiles.first { profile in
+        return profiles(matching: searchDomains, ssid: ssid).first ?? profiles.first { $0.ssid == ssid && $0.searchDomain.isEmpty }
+    }
+    /// 读不到 SSID 时，搜索域同样匹配、因此也可能是当前网络的其他配置。
+    func alternativeProfiles(ssid: String?, searchDomains: [String]) -> [WifiProfile] {
+        guard fixedProfile == nil, ssid == nil else { return [] }
+        return Array(profiles(matching: searchDomains, ssid: nil).dropFirst())
+    }
+    private func profiles(matching searchDomains: [String], ssid: String?) -> [WifiProfile] {
+        let found = Set(searchDomains.compactMap { try? DNSName($0).lowercased })
+        return profiles.filter { profile in
             guard ssid == nil || ssid == profile.ssid, !profile.searchDomain.isEmpty,
                   let wanted = try? DNSName(profile.searchDomain).lowercased else { return false }
             return found.contains(wanted)
         }
-        return specific ?? profiles.first { $0.ssid == ssid && $0.searchDomain.isEmpty }
     }
 
     /// 旧版本的设置文件缺少新增项时使用默认值，不影响其余设置。

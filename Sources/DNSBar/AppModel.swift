@@ -17,7 +17,7 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
     /// 暂停期间系统仍使用本机，由 DNSBar 直接转给网络 DNS；这是自动恢复的时间。
     @Published private(set) var pausedUntil: Date?
     @Published private(set) var localRunning = false
-    @Published var problem: String? { didSet { if let problem { NSLog("问题：\(problem)") } } }
+    @Published var problem: String? { didSet { if let problem { NSLog("%@", "问题：\(problem)") } } }
     @Published var notice: String?
     @Published var language: Language {
         didSet {
@@ -323,7 +323,7 @@ final class AppModel: NSObject, ObservableObject, CLLocationManagerDelegate {
             let ports: (udp: Int32, tcp: Int32)
             do { ports = try await helper.openPorts() } catch let error as TakeoverError { throw error } catch {
                 // 系统返回的连接错误，而不是辅助程序自己的答复。
-                NSLog("连接辅助程序失败，重新注册：\(error)")
+                NSLog("%@", "连接辅助程序失败，重新注册：\(error)")
                 try await helper.reinstall()
                 guard helper.status == .enabled else {
                     takeover = .needsApproval

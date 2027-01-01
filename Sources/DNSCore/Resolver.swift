@@ -121,6 +121,12 @@ public actor Resolver {
         var errorDescription: String? { tr("期间网络或上游已切换，请重试", "The network or upstreams changed meanwhile. Try again") }
     }
 
+    /// 等待期间已被更新的结果取代或被清除，失败也不能说明现在的情况。
+    private struct Superseded: LocalizedError {
+        let cause: Error
+        var errorDescription: String? { cause.localizedDescription }
+    }
+
     /// 没有缓存的回答最多让客户端记这么久。
     private static let uncachedTTL: UInt32 = 60
 
@@ -184,6 +190,9 @@ public actor Resolver {
         catch where error is Rerouted && retry < 3 {
             return await resolve(query, retry: retry + 1, previousMode: mode.version, requiredGroup: internalGroup)
         } catch {
+            // 等待期间手动刷新等已经得到新结果，连接断开就不影响这次回答。换过网络的不用。
+            if target.routing == routing, !cache.paused, let entry = cache.update({ $0.peek(key) }), entry.isFresh(),
+               entry.message.rcode != RCode.servFail { return entry.response(to: query) }
             log.error("上游失败：\(error.localizedDescription, privacy: .private)")
             return query.errorResponse(RCode.servFail)
         }
@@ -303,6 +312,7 @@ public actor Resolver {
         let sent = Date()
         var reply: Message
         do { reply = try await send(Self.upstreamQuery(query), to: target) } catch {
+            if permits[permit] == nil, !(error is Rerouted) { throw Superseded(cause: error) }
             // 没有网络时不记住失败，恢复后马上就能查到。
             guard foreground, config.servfailTTL > 0, !(error is Rerouted), !(error is NetworkUnavailable), !Task.isCancelled else { throw error }
             log.error("上游失败，短暂缓存 SERVFAIL：\(error.localizedDescription, privacy: .private)")
@@ -493,8 +503,8 @@ public actor Resolver {
             }
             return true
         } catch {
-            // 被取消或中途换了网络，不算这个域名失败。
-            if !Task.isCancelled, !(error is Rerouted), !(error is CancellationError), started == epoch, history.canRefresh(key, router) { prefetchAfter[key] = Date().addingTimeInterval(300) }
+            // 被取消、已被取代或中途换了网络，不算这个域名失败。
+            if !Task.isCancelled, !(error is Rerouted), !(error is Superseded), !(error is CancellationError), started == epoch, history.canRefresh(key, router) { prefetchAfter[key] = Date().addingTimeInterval(300) }
             return false
         }
     }

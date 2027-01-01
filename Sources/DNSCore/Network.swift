@@ -70,8 +70,9 @@ public enum NetworkReader {
 
     static func servers(manual: [String], original: [String]?, active: [String], dhcp: [IPAddress]) -> [IPAddress] {
         func usable(_ list: [String]) -> [IPAddress] { list.compactMap(IPAddress.init).filter { !$0.isLocal } }
-        let takenOver = manual.compactMap(IPAddress.init).contains(where: \.isLocal)
-        let configured = usable(takenOver ? original ?? [] : manual)
+        // 接管后又手动加了别的地址时，用新加的；只剩本机地址时才用接管前的。
+        let takenOver = manual.compactMap(IPAddress.init).contains(where: \.isLocal), added = usable(manual)
+        let configured = added.isEmpty && takenOver ? usable(original ?? []) : added
         if !configured.isEmpty { return configured }
         let current = usable(active)
         return current.isEmpty ? dhcp.filter { !$0.isLocal } : current

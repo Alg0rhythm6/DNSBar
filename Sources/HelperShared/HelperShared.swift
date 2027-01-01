@@ -32,14 +32,16 @@ public enum HelperInfo {
 
 public struct DNSBackup: Codable, Equatable {
     public let service: String
-    /// 为空表示原来由 DHCP 自动配置。
+    /// 接管前的原设置，之后不再改动。为空表示原来由 DHCP 自动配置。
     public let servers: [String]
+    /// 正在恢复成的地址，与原设置不同时才有。提交后中断，靠它认出需要重新应用的设置。
+    public let target: [String]?
     /// 系统给服务的固定编号，改名后不变；旧版本的备份里没有。
     public let serviceID: String?
     /// 仅向接管的服务提供原地址。同名服务和无编号的旧备份都不能代用。
     public func servers(for id: String) -> [String]? { serviceID == id ? servers : nil }
 
-    public init(service: String, servers: [String], serviceID: String? = nil) { self.service = service; self.servers = servers; self.serviceID = serviceID }
+    public init(service: String, servers: [String], serviceID: String? = nil, target: [String]? = nil) { self.service = service; self.servers = servers; self.serviceID = serviceID; self.target = target }
 }
 
 /// 一律用编号指明网络服务：不同网络位置里可能有同名的服务，名称也可能被改掉。
@@ -226,14 +228,15 @@ public struct Takeover {
             // 在提交之前补齐编号，应用失败后仍可安全重试。
             try JSONEncoder().encode(DNSBackup(service: saved.service, servers: saved.servers, serviceID: id)).write(to: backup, options: .atomic)
         }
-        // 备份仍在且原值已提交时，上次可能在应用之前中断。此时只重新应用。
+        // 备份仍在且恢复的地址已提交时，上次可能在应用之前中断。此时只重新应用。
         // 接管期间加了别的地址时，保留它们，只去掉接管写入的本机地址。
-        if let current = try backend.read(id), current.contains(Self.local[0]) || current == saved.servers {
+        if let current = try backend.read(id), current.contains(Self.local[0]) || current == saved.servers || current == saved.target {
             let added = current.filter { $0 != Self.local[0] }
-            let target = current == saved.servers || added.isEmpty ? saved.servers : added
-            if target != saved.servers {
-                // 先记下新的目标，提交后中断也能重新应用。
-                try JSONEncoder().encode(DNSBackup(service: saved.service, servers: target, serviceID: id)).write(to: backup, options: .atomic)
+            let target = added.isEmpty ? saved.servers : added
+            let pending = target == saved.servers ? nil : target
+            if pending != saved.target {
+                // 先记下目标，提交后中断也能重新应用。原设置仍保留：没有提交成功而用户又撤销了新增的地址时，还要用它恢复。
+                try JSONEncoder().encode(DNSBackup(service: saved.service, servers: saved.servers, serviceID: id, target: pending)).write(to: backup, options: .atomic)
             }
             let applied = try backend.write(id, target, expecting: current)
             let actual = try backend.read(id)

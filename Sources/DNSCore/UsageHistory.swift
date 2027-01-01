@@ -71,7 +71,7 @@ struct FrequentDomains {
         for key in keys {
             if router.isInternal(key.name) {
                 // 无法确认网络时只回答，不记录。
-                guard router.hasMatchedProfile else { continue }
+                guard router.isOwnInternal(key.name) else { continue }
                 if internals[router.historyGroup, default: UsageHistory()].record(key, now: now) { changed = true }
             } else if !router.isConfigured(key.name), !known.contains(key.name) {
                 if shared.record(key, now: now) { changed = true }
@@ -82,7 +82,7 @@ struct FrequentDomains {
 
     /// 现在的网络里可以主动刷新这条记录。
     func canRefresh(_ key: CacheKey, _ router: Router) -> Bool {
-        if router.isInternal(key.name) { return router.hasMatchedProfile && internals[router.historyGroup]?.items[key] != nil }
+        if router.isInternal(key.name) { return router.isOwnInternal(key.name) && internals[router.historyGroup]?.items[key] != nil }
         return shared.items[key] != nil && !router.isConfigured(key.name)
     }
     /// 现在的网络里可以刷新的常用域名，最常用的在前。

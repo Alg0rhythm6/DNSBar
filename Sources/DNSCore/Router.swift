@@ -11,7 +11,11 @@ public struct NetworkContext: Hashable, Sendable {
 }
 
 public struct Router: Sendable {
-    struct Route: Sendable { let suffix: DNSName; let pool: UpstreamPool? }
+    struct Route: Sendable {
+        let suffix: DNSName; let pool: UpstreamPool?
+        /// 属于当前配置。否则只是可能属于当前网络，照样不发给公共上游，但不记入这个配置的历史。
+        var isOwn = true
+    }
 
     /// macOS 用它检测 Wi-Fi 是否需要登录。只有当前网络的 DNS 在登录前能回答，结果登录后还会变，所以不缓存。
     static let captivePortal = try! DNSName("captive.apple.com")
@@ -93,11 +97,22 @@ public struct Router: Sendable {
             let pool = fixed.isEmpty ? networkPool : try systemPool(fixed)
             for domain in item.domains { routes.append(Route(suffix: try DNSName(domain).lowercased, pool: pool)) }
         }
+        // 读不到 SSID，又有几个配置的搜索域相同时，不能确定选对了，其余配置的内部域名也只交给当前网络。
+        let chosen = routes.map(\.suffix)
+        let alternatives = config.alternativeProfiles(ssid: network.ssid, searchDomains: network.searchDomains)
+        for item in alternatives {
+            for domain in item.domains {
+                let suffix = try DNSName(domain).lowercased
+                if !chosen.contains(where: suffix.isWithin) { routes.append(Route(suffix: suffix, pool: networkPool, isOwn: false)) }
+            }
+        }
         self.routes = routes.sorted { $0.suffix.labelCount > $1.suffix.labelCount }
         internalSuffixes = try config.profiles.flatMap(\.domains).map { try DNSName($0).lowercased }
         group = profile?.cacheGroup ?? "default"
         historyGroup = profile?.historyGroup ?? "default"
         var parts = [publicPool.identity, profile == nil ? "network:\(network.ssid ?? "")|\(network.fingerprint)" : historyGroup]
+        // 不能确定是哪一个网络时，换了地方要重新查询，即使两处的 DNS 地址相同。
+        if !alternatives.isEmpty { parts.append("network:|\(network.fingerprint)") }
         parts += self.routes.map { "\($0.suffix)=\($0.pool?.identity ?? "unavailable")" }
         // 网络原有 DNS 变化后，上游主机名的地址要重新解析。
         parts += bootstrap.map { "bootstrap:\($0.key)=\($0.value.identity)" }.sorted()
@@ -108,6 +123,11 @@ public struct Router: Sendable {
     func isInternal(_ name: DNSName) -> Bool {
         let name = name.lowercased
         return routes.contains { name.isWithin($0.suffix) }
+    }
+    /// 属于已识别的配置，可以记入它的历史并提前刷新。
+    func isOwnInternal(_ name: DNSName) -> Bool {
+        let name = name.lowercased
+        return hasMatchedProfile && routes.contains { $0.isOwn && name.isWithin($0.suffix) }
     }
     /// 属于任何一个配置的内部域名，包括当前没有生效的。
     func isConfigured(_ name: DNSName) -> Bool {
